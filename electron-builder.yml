@@ -1,0 +1,61 @@
+appId: io.github.bobozaur.YouTubeTV
+productName: YouTubeTV
+artifactName: YouTubeTV-${version}-${arch}.${ext}
+asar: true
+extraFiles:
+  - from: scripts/youtube-tv-control
+    to: youtube-tv-control
+directories:
+  output: release
+files:
+  - dist/**
+  - package.json
+  - LICENSE
+  - THIRD_PARTY_NOTICES.md
+  - '!dist/*.map'
+linux:
+  syncDesktopName: true
+  executableName: youtube-tv
+  icon: dist/icon.png
+  category: AudioVideo
+  synopsis: Configurable YouTube TV receiver
+  description: A Linux desktop receiver with phone pairing, system audio controls and optional TV automation.
+  target:
+    - deb
+    - rpm
+  desktop:
+    entry:
+      Name: YouTubeTV
+      StartupNotify: 'true'
+      Keywords: YouTube;TV;Video;Cast;
+deb:
+  depends:
+    - libgtk-3-0 | libgtk-3-0t64
+    - libnotify4
+    - libnss3
+    - libxss1
+    - libxtst6
+    - libasound2 | libasound2t64
+    - libgbm1
+    - libsecret-1-0
+    - xdg-utils
+    - pulseaudio-utils
+    - swayidle
+    - systemd
+rpm:
+  depends:
+    - gtk3
+    - libnotify
+    - nss
+    - libXScrnSaver
+    - libXtst
+    - alsa-lib
+    - mesa-libgbm
+    - libsecret
+    - xdg-utils
+    - pulseaudio-utils
+    - swayidle
+    - systemd
+  fpm:
+    - --rpm-rpmbuild-define
+    - _build_id_links none

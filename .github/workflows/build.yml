@@ -1,0 +1,36 @@
+name: Build and test
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build, test and package in Docker
+        run: |
+          ./scripts/container.sh bash -lc '
+            set -e
+            npm ci
+            node node_modules/electron/install.js
+            npm run check
+            npm test
+            npm run build
+            npm run test:desktop
+            npm run test:audio
+            npx electron-builder --linux --x64 --arm64 --publish never
+          '
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-packages
+          path: |
+            release/*.rpm
+            release/*.deb
+          if-no-files-found: error
