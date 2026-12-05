@@ -2,7 +2,7 @@
 
 This independent application is inspired by [Marcos Rodríguez Yélamo's YouTubeTV](https://github.com/marcosrg9/YouTubeTV). The original application's behavior provided the starting point for the receiver design.
 
-The original project's MIT notice is retained below. Electron/Chromium and bundled npm dependencies retain their own licenses and notices in the distributed package. `@achingbrain/ssdp` is used under its MIT license option.
+The original project's MIT notice is retained below. YouTubeTV uses Tauri under its MIT license option and the Rust GTK and WebKitGTK bindings under their MIT licenses. Rust dependency versions are listed in `src-tauri/Cargo.lock`. The GTK and WebKitGTK libraries are provided by the system under their respective licenses.
 
 YouTube is a trademark of Google LLC. This project is independent and is not endorsed by Google.
 

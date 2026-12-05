@@ -62,20 +62,19 @@
       <fieldset class="card">
         <legend>TV power</legend>
         <label class="check"><input id="tv-enabled" type="checkbox"> Enable TV power integration</label>
-        <p class="subtle">Playing prevents idle standby, including while the receiver is hidden. Quit leaves the TV’s power unchanged.</p>
+        <p class="subtle">Playback inhibits desktop sleep, including while hidden. TV On can run when playback starts or resumes; desktop idle automation stays independent.</p>
         <div id="tv-options" hidden>
           <div class="fields">
-            <div class="field"><label for="tv-backend">TV control</label><select id="tv-backend"><option value="dbus">D-Bus HDMI-CEC</option><option value="home-assistant">Home Assistant</option></select></div>
-            <div class="field"><label for="tv-idle-seconds">Idle standby after (seconds)</label><input id="tv-idle-seconds" type="number" min="30" max="86400" step="1" required><small>300 seconds is five minutes. Playback and desktop display inhibitors prevent standby.</small></div>
+            <div class="field"><label for="tv-backend">TV control</label><select id="tv-backend"><option value="dbus">D-Bus HDMI-CEC</option><option value="home-assistant">Home Assistant</option><option value="command">Existing power helper</option></select></div>
           </div>
           <div class="checks">
-            <label class="check"><input id="tv-wake-on-play" type="checkbox"> Wake on a deliberate Play or Resume</label>
-            <label class="check"><input id="tv-pause-on-standby" type="checkbox"> Pause when TV standby is confirmed</label>
+            <label class="check"><input id="tv-wake-on-play" type="checkbox"> Turn TV On when playback starts or resumes</label>
           </div>
           <div id="tv-dbus" class="backend-fields">
             <details><summary>D-Bus connection</summary>
               <div class="fields">
                 <div class="field"><label for="dbus-bus">Bus</label><select id="dbus-bus"><option value="system">System</option><option value="session">User session</option></select></div>
+                <div class="field"><label for="dbus-ssh-host">SSH target (optional)</label><input id="dbus-ssh-host" maxlength="512" autocomplete="off" spellcheck="false" aria-describedby="dbus-ssh-note"><small id="dbus-ssh-note">Leave blank for local D-Bus. SSH requires the System bus and uses your normal SSH configuration.</small></div>
                 <div class="field"><label for="dbus-service">Service</label><input id="dbus-service" autocomplete="off" spellcheck="false"></div>
                 <div class="field"><label for="dbus-path">Object path</label><input id="dbus-path" autocomplete="off" spellcheck="false"></div>
                 <div class="field"><label for="dbus-interface">Interface</label><input id="dbus-interface" autocomplete="off" spellcheck="false"></div>
@@ -85,6 +84,9 @@
               </div>
             </details>
           </div>
+          <div id="tv-command" class="backend-fields" hidden>
+            <div class="field"><label for="tv-command-argv">Helper command (JSON argument list)</label><input id="tv-command-argv" autocomplete="off" spellcheck="false"><small>The helper receives on, off or status as its final argument and must report confirmed power state as JSON.</small></div>
+          </div>
           <div id="tv-home-assistant" class="backend-fields" hidden>
             <div class="fields">
               <div class="field"><label for="ha-url">Home Assistant URL</label><input id="ha-url" type="url" placeholder="https://home-assistant.example" autocomplete="off" spellcheck="false"></div>
@@ -92,23 +94,13 @@
               <div class="field"><label for="ha-power-script">Power script entity</label><input id="ha-power-script" placeholder="script.tv_power" autocomplete="off" spellcheck="false"></div>
               <div class="field"><label for="ha-status-entity">Observed status entity</label><input id="ha-status-entity" placeholder="binary_sensor.tv_status" autocomplete="off" spellcheck="false"></div>
             </div>
-            <details><summary>Home Assistant events</summary>
-              <div class="fields">
-                <div class="field"><label for="ha-selector-entity">Sleep selector entity (optional)</label><input id="ha-selector-entity" placeholder="input_select.tv_sleep" autocomplete="off" spellcheck="false"></div>
-                <div class="field"><label for="ha-intent-event">Power intent event type</label><input id="ha-intent-event" autocomplete="off" spellcheck="false"></div>
-              </div>
-              <p class="subtle">The existing power script handles serialized requests. Waking the TV does not change the sleep selector or cancel its timer.</p>
-            </details>
+            <p class="subtle">Uses ordinary power-script and status permissions. Waking does not change Home Assistant sleep timers.</p>
           </div>
-          <div class="actions"><button id="tv-on" type="button" data-command="tv-on">TV On</button><button id="tv-off" type="button" data-command="tv-off">TV Off</button><small>Uses the currently saved TV settings.</small></div>
+          <div class="actions"><button id="tv-on" type="button" data-command="tv-on">TV On</button><button id="tv-off" type="button" data-command="tv-off">TV Off</button><small>Uses the currently saved TV settings.</small><small id="tv-power-status" role="status" hidden></small></div>
         </div>
       </fieldset>
       <div class="save-bar"><span id="dirty-state" class="subtle">No unsaved changes</span><button id="save" type="submit" class="primary">Save settings</button></div>
     </form>
-    <section class="card diagnostics" aria-labelledby="diagnostics-heading">
-      <h2 id="diagnostics-heading">Status</h2>
-      <ul id="diagnostics"><li>Loading…</li></ul>
-    </section>
   </main>
 </body>
 </html>

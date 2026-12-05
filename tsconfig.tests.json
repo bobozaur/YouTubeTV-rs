@@ -1,4 +1,11 @@
 {
   "extends": "./tsconfig.json",
-  "compilerOptions": { "sourceMap": true }
+  "compilerOptions": {
+    "noEmit": false,
+    "rootDir": ".",
+    "outDir": ".cache/browser-tests",
+    "sourceMap": true,
+    "types": ["node"]
+  },
+  "include": ["src/**/*.ts", "tests/**/*.test.ts"]
 }

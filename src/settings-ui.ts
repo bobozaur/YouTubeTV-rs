@@ -1,5 +1,5 @@
-import type { AppConfig } from "./config";
-import type { SettingsCommand, SettingsSnapshot } from "./settings-preload";
+import type { AppConfig, SettingsCommand, SettingsSnapshot } from "./settings-api";
+import { tauriSettings } from "./tauri-settings";
 
 function element<T extends HTMLElement>(id: string): T {
   const value = document.getElementById(id);
@@ -10,6 +10,7 @@ const input = (id: string) => element<HTMLInputElement>(id);
 const select = (id: string) => element<HTMLSelectElement>(id);
 const form = element<HTMLFormElement>("settings-form");
 const feedback = element<HTMLParagraphElement>("feedback");
+const settings = window.settings = tauriSettings;
 let baseConfig: AppConfig | undefined;
 let latest: SettingsSnapshot | undefined;
 let dirty = false;
@@ -31,13 +32,16 @@ function availability(): void {
   for (const field of form.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>("input, select, button"))
     field.disabled = busy || !baseConfig;
   const enabled = input("tv-enabled").checked;
-  const dbus = select("tv-backend").value === "dbus";
+  const backend = select("tv-backend").value;
+  const dbus = backend === "dbus";
   element("tv-options").hidden = !enabled;
   element("tv-dbus").hidden = !dbus;
-  element("tv-home-assistant").hidden = dbus;
+  element("tv-home-assistant").hidden = backend !== "home-assistant";
+  element("tv-command").hidden = backend !== "command";
   toggleFields(element("tv-options"), busy || !baseConfig || !enabled);
   toggleFields(element("tv-dbus"), busy || !baseConfig || !enabled || !dbus);
-  toggleFields(element("tv-home-assistant"), busy || !baseConfig || !enabled || dbus);
+  toggleFields(element("tv-home-assistant"), busy || !baseConfig || !enabled || backend !== "home-assistant");
+  toggleFields(element("tv-command"), busy || !baseConfig || !enabled || backend !== "command");
   for (const button of document.querySelectorAll<HTMLButtonElement>("[data-command]")) {
     const tvCommand = button.dataset["command"]?.startsWith("tv-");
     button.disabled = busy || !baseConfig || !!(tvCommand && !latest?.config.tv.enabled);
@@ -86,13 +90,6 @@ function audioView(snapshot: SettingsSnapshot): void {
     ? `${missing ? "Selected output is disconnected; using the system default until it returns. " : ""}Volume and mute change the physical output, including other applications using it.`
     : "System audio is unavailable. Playback remains usable; refresh after reconnecting an output.";
 }
-function diagnosticView(values: readonly string[]): void {
-  const list = element<HTMLUListElement>("diagnostics");
-  list.replaceChildren();
-  for (const text of values.length ? values : ["No current diagnostics."]) {
-    const item = document.createElement("li"); item.textContent = text; list.append(item);
-  }
-}
 function renderForm(config: AppConfig, snapshot: SettingsSnapshot): void {
   input("receiver-name").value = config.receiver.name;
   input("receiver-interface").value = config.receiver.interfaceName;
@@ -106,11 +103,11 @@ function renderForm(config: AppConfig, snapshot: SettingsSnapshot): void {
   displayChoices(snapshot, config.window.displayId === undefined ? "" : String(config.window.displayId));
   input("tv-enabled").checked = config.tv.enabled;
   select("tv-backend").value = config.tv.backend;
-  input("tv-idle-seconds").value = String(config.tv.idleSeconds);
   input("tv-wake-on-play").checked = config.tv.wakeOnPlay;
-  input("tv-pause-on-standby").checked = config.tv.pauseOnStandby;
+  input("tv-command-argv").value = JSON.stringify(config.tv.command.argv);
   const dbus = config.tv.dbus;
   select("dbus-bus").value = dbus.bus ?? "system";
+  input("dbus-ssh-host").value = dbus.sshHost ?? "";
   input("dbus-service").value = dbus.service;
   input("dbus-path").value = dbus.path;
   input("dbus-interface").value = dbus.interface;
@@ -122,8 +119,6 @@ function renderForm(config: AppConfig, snapshot: SettingsSnapshot): void {
   input("ha-token-file").value = ha.tokenFile;
   input("ha-power-script").value = ha.powerScriptEntity;
   input("ha-status-entity").value = ha.statusEntity;
-  input("ha-selector-entity").value = ha.selectorEntity ?? "";
-  input("ha-intent-event").value = ha.intentEventType ?? "";
 }
 
 /** Clone the latest snapshot so identity, window bounds and unedited state maps survive. */
@@ -143,10 +138,12 @@ function editedConfig(): AppConfig {
   if (display) config.window.displayId = Number(display); else delete config.window.displayId;
   config.tv.enabled = input("tv-enabled").checked;
   config.tv.backend = select("tv-backend").value as AppConfig["tv"]["backend"];
-  config.tv.idleSeconds = input("tv-idle-seconds").valueAsNumber;
   config.tv.wakeOnPlay = input("tv-wake-on-play").checked;
-  config.tv.pauseOnStandby = input("tv-pause-on-standby").checked;
+  try { config.tv.command.argv = JSON.parse(input("tv-command-argv").value); }
+  catch { throw new Error("TV command must be a JSON argument list."); }
   config.tv.dbus.bus = select("dbus-bus").value as "system" | "session";
+  const sshHost = input("dbus-ssh-host").value.trim();
+  if (sshHost) config.tv.dbus.sshHost = sshHost; else delete config.tv.dbus.sshHost;
   config.tv.dbus.service = input("dbus-service").value.trim();
   config.tv.dbus.path = input("dbus-path").value.trim();
   config.tv.dbus.interface = input("dbus-interface").value.trim();
@@ -159,19 +156,21 @@ function editedConfig(): AppConfig {
   config.tv.homeAssistant.tokenFile = input("ha-token-file").value.trim();
   config.tv.homeAssistant.powerScriptEntity = input("ha-power-script").value.trim();
   config.tv.homeAssistant.statusEntity = input("ha-status-entity").value.trim();
-  config.tv.homeAssistant.selectorEntity = input("ha-selector-entity").value.trim();
-  config.tv.homeAssistant.intentEventType = input("ha-intent-event").value.trim();
   return config;
 }
 
 async function refresh(replaceForm: boolean): Promise<void> {
-  const snapshot = await window.settings.load();
+  const snapshot = await settings.load();
   latest = snapshot;
   // The live window can move while Settings is open; retain its latest saved bounds.
   baseConfig = structuredClone(snapshot.config);
   if (replaceForm) { renderForm(snapshot.config, snapshot); markDirty(false); }
   else displayChoices(snapshot, select("window-display").value);
-  audioView(snapshot); diagnosticView(snapshot.diagnostics);
+  audioView(snapshot);
+  const power = element("tv-power-status");
+  const states = { on: "On", standby: "Standby", unknown: "Unknown" };
+  power.hidden = !snapshot.tvStatus;
+  power.textContent = snapshot.tvStatus ? `Observed power: ${states[snapshot.tvStatus]}` : "";
 }
 
 form.addEventListener("input", () => { markDirty(true); availability(); });
@@ -180,7 +179,7 @@ form.addEventListener("submit", event => {
   event.preventDefault();
   if (!form.reportValidity()) return;
   void action(async () => {
-    const result = await window.settings.save(editedConfig());
+    const result = await settings.save(editedConfig());
     if (!result.ok) throw new Error(result.error ?? "Settings could not be saved.");
     await refresh(true);
     message(result.restartRequired ? "Saved. Restart YouTubeTV to apply the changes that require a restart." : "Settings saved.");
@@ -192,8 +191,8 @@ element("refresh").addEventListener("click", () => { void action(async () => {
 for (const button of document.querySelectorAll<HTMLButtonElement>("[data-command]")) {
   button.addEventListener("click", () => { void action(async () => {
     const command = button.dataset["command"] as SettingsCommand;
-    await window.settings.command(command); await refresh(false);
-    message(command.startsWith("tv-") ? "TV request sent. Check Status for the observed result." : "Playback command sent.");
+    await settings.command(command); await refresh(false);
+    message(command.startsWith("tv-") ? "TV request sent." : "Playback command sent.");
   }); });
 }
 input("audio-volume").addEventListener("input", () => {
@@ -202,14 +201,14 @@ input("audio-volume").addEventListener("input", () => {
   input("audio-volume").setAttribute("aria-valuetext", `${value} percent`);
 });
 input("audio-volume").addEventListener("change", () => { void action(async () => {
-  await window.settings.volume(input("audio-volume").valueAsNumber); await refresh(false); message("System volume updated.");
+  await settings.volume(input("audio-volume").valueAsNumber); await refresh(false); message("System volume updated.");
 }); });
 input("audio-muted").addEventListener("change", () => { void action(async () => {
-  await window.settings.mute(input("audio-muted").checked); await refresh(false); message("System mute updated.");
+  await settings.mute(input("audio-muted").checked); await refresh(false); message("System mute updated.");
 }); });
 select("audio-output").addEventListener("change", () => { void action(async () => {
   const name = select("audio-output").value;
-  await window.settings.selectOutput(name);
+  await settings.selectOutput(name);
   await refresh(false); message(name ? "Receiver output updated." : "Following the system default output.");
 }); });
 

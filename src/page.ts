@@ -1,7 +1,54 @@
-import type { PageCommand, PageEvent } from './protocol';
+import { dialPairing, type PageCommand, type PageEvent, type PageMediaTrack } from './protocol';
 
 export const YOUTUBE_BUILD = 'kabuki.base_cr.en_US.vrXMkTEZrDk.es5.O';
 export const YOUTUBE_PLAYER_BUILD = 'fad7e4e9';
+export const CURRENT_YOUTUBE_BUILD = 'kabuki.base_cr.en_US.ktzbxx7TgCs.es5.O';
+export const CURRENT_YOUTUBE_PLAYER_BUILD = 'ad8d59ae';
+export const YOUTUBE_BUILD_20261119 = 'kabuki.base_cr.en_US.oB0Yk8isEp8.es5.O';
+export const YOUTUBE_PLAYER_BUILD_20261119 = '983e9c18';
+export const YOUTUBE_BUILD_20261120 = 'kabuki.base_cr.en_US.YOs-hklVpZQ.es5.O';
+export const YOUTUBE_PLAYER_BUILD_20261120 = '6b3d0364';
+export const YOUTUBE_BUILD_20261127 = 'kabuki.base_cr.en_US.kOH6wapiUZY.es5.O';
+export const YOUTUBE_PLAYER_BUILD_20261127 = 'b485e332';
+export const YOUTUBE_BUILD_20261205 = 'kabuki.base_cr.en_US.x4Ff722PKZs.es5.O';
+export const YOUTUBE_PLAYER_BUILD_20261205 = '05692067';
+interface NativeBuildProfile {
+  playerBuilds: readonly string[];
+  globals: Readonly<Record<string, string>>;
+  facade: string; pair: string; volume: string; logicalVolume: string; next: string; previous: string;
+  devices: string; dispatch: string; autoplayMode: string; activeDevices?: string;
+}
+// Private symbols are qualified per page/player build, never guessed at runtime.
+const NATIVE_BUILDS: Readonly<Record<string, NativeBuildProfile>> = {
+  [YOUTUBE_BUILD]: { playerBuilds: [YOUTUBE_PLAYER_BUILD], globals: {},
+    facade: 'Cd', pair: 'qM', volume: 'ZI', logicalVolume: 'nU', next: 'sv', previous: 'tv',
+    devices: 'Ze', dispatch: 'Tb', autoplayMode: 'I' },
+  [CURRENT_YOUTUBE_BUILD]: { playerBuilds: [CURRENT_YOUTUBE_PLAYER_BUILD, 'b559f50c'],
+    globals: { As: 'Cs', zJ: 'DJ', vS: 'sS', sp: 'up', Yr: '$r', Hr: 'Jr', sWb: 'EWb',
+      lT: 'iT', CVb: 'OVb', LR: 'IR', op: 'qp', pp: 'rp' },
+    facade: 'Dd', pair: 'tM', volume: 'eJ', logicalVolume: 'tU', next: 'vv', previous: 'wv',
+    devices: 'Ze', dispatch: 'Tb', autoplayMode: 'I' },
+  [YOUTUBE_BUILD_20261119]: { playerBuilds: [YOUTUBE_PLAYER_BUILD_20261119],
+    globals: { As: 'Ps', zJ: 'HQ', vS: 'JR', sp: 'Cp', Yr: 'Ep', Hr: 'Wr', sWb: 'JUb',
+      lT: 'BS', CVb: 'TTb', LR: '$Q', op: 'yp', pp: 'zp', kk: 'pk', fta: 'bta' },
+    facade: 'Gd', pair: 'yK', volume: 'EH', logicalVolume: 'vS', next: 'Du', previous: 'Eu',
+    devices: 'ef', dispatch: 'Rb', autoplayMode: 'S' },
+  [YOUTUBE_BUILD_20261120]: { playerBuilds: [YOUTUBE_PLAYER_BUILD_20261120, '3dc75896'],
+    globals: { As: 'Ss', zJ: 'EQ', vS: 'GR', sp: 'Ap', Yr: 'Cp', Hr: '$r', sWb: 'jVb',
+      lT: 'yS', CVb: 'tUb', LR: 'XQ', op: 'wp', pp: 'xp', kk: 'rk', fta: 'gta' },
+    facade: 'Gd', pair: 'DK', volume: 'KH', logicalVolume: 'xS', next: 'Iu', previous: 'Ju',
+    devices: 'ff', dispatch: 'Tb', autoplayMode: 'S', activeDevices: 'F' },
+  [YOUTUBE_BUILD_20261127]: { playerBuilds: [YOUTUBE_PLAYER_BUILD_20261127, '9244921b'],
+    globals: { As: 'vs', zJ: 'vQ', vS: 'xR', sp: 'tp', Yr: 'vp', O: 'P', Hr: 'Tr', sWb: 'aYb',
+      lT: 'rS', CVb: 'kXb', LR: 'OQ', op: 'pp', pp: 'qp', kk: 'lk', fta: 'ita' },
+    facade: 'Kd', pair: 'aL', volume: 'gI', logicalVolume: 'aT', next: 'bv', previous: 'cv',
+    devices: 'jf', dispatch: 'Tb', autoplayMode: 'S', activeDevices: 'F' },
+  [YOUTUBE_BUILD_20261205]: { playerBuilds: [YOUTUBE_PLAYER_BUILD_20261205],
+    globals: { As: 'xs', zJ: 'kJ', vS: '$R', sp: 'up', Yr: 'wp', Hr: 'Ur', sWb: 'Y1b',
+      lT: 'TS', CVb: 'h1b', LR: 'pR', op: 'qp', pp: 'rp', kk: 'nk', fta: 'wta' },
+    facade: 'Md', pair: 'dL', volume: 'kI', logicalVolume: 'lT', next: 'dv', previous: 'ev',
+    devices: 'kf', dispatch: 'Ub', autoplayMode: 'U', activeDevices: 'F' },
+};
 type VolumeEvent = Extract<PageEvent, { type: 'volume' }>;
 type RecordValue = Record<string, unknown>;
 const record = (value: unknown): RecordValue | undefined =>
@@ -39,19 +86,17 @@ export function volumeActionIntent(value: unknown): VolumeEvent | undefined {
   }
 }
 
-/** Physical loss is not an explicit departure. Invalidation retains the last count. */
+/** Only authoritative server snapshots change membership; transport loss retains it. */
 export class ControllerPresence {
   private ids = new Set<string>();
-  private known = false;
+  get hasControllers(): boolean { return this.ids.size > 0; }
   invalidate(): Extract<PageEvent, { type: 'controllers' }> {
-    this.known = false;
     return { type: 'controllers', count: this.ids.size, known: false };
   }
-  observe(ids: readonly string[], explicitDeparture?: string): { observation: Extract<PageEvent, { type: 'controllers' }>; final: boolean } {
+  observe(ids: readonly string[]): { observation: Extract<PageEvent, { type: 'controllers' }>; final: boolean } {
     const next = new Set(ids);
-    const final = this.known && explicitDeparture !== undefined && this.ids.has(explicitDeparture)
-      && next.size === 0;
-    this.ids = next; this.known = true;
+    const final = this.ids.size > 0 && next.size === 0;
+    this.ids = next;
     return { observation: { type: 'controllers', count: next.size, known: true }, final };
   }
 }
@@ -59,26 +104,33 @@ export class ControllerPresence {
 /** A completed matching native response is required; restricted Next is not queue end. */
 export function queueContinuation(facts: {
   responseMatches: boolean; responseComplete: boolean; adActive: boolean;
-  hasNext: unknown; autoplayMode: unknown;
+  hasNext: unknown; autoplayMode: unknown; loopMode?: unknown;
 }): boolean | undefined {
   if (!facts.responseMatches || !facts.responseComplete || facts.adActive) return;
   if (facts.hasNext === true) return true;
-  if (facts.hasNext === false && facts.autoplayMode === 'DISABLED') return false;
+  // UNSUPPORTED also means no remote autoplay, but includes loop modes: a
+  // repeat-one playlist can lack a Next item while still continuing playback.
+  const autoplayOff = (facts.autoplayMode === 'DISABLED' || facts.autoplayMode === 'UNSUPPORTED')
+    && facts.loopMode === 'LOOP_MODE_OFF';
+  if (facts.hasNext === false && autoplayOff) return false;
   return undefined;
 }
 
-export function explicitDeparture(value: unknown): string | undefined {
-  const details = record(value);
-  if (!details || booleanValue(details.ui) !== true || typeof details.deviceId !== 'string') return;
-  if (['MDX_SESSION_DISCONNECT_BEHAVIOR_DISCONNECTED_BY_USER',
-    'MDX_SESSION_DISCONNECT_BEHAVIOR_ROUTE_UNSELECTED',
-    'MDX_SESSION_DISCONNECT_BEHAVIOR_DISCONNECTED_BY_USER_PLAY_ON_PHONE'].includes(String(details.disconnectBehavior)))
-    return details.deviceId;
-  return undefined;
-}
-
-function jsonRecord(value: unknown): RecordValue | undefined {
-  try { return record(typeof value === 'string' ? JSON.parse(value) : value); } catch { return; }
+// Native QR defaults missing type to REMOTE_CONTROL and identity to id || name.
+// Reject malformed members rather than misreading a partial snapshot as empty.
+export function loungeControllerIds(value: unknown): string[] | undefined {
+  let devices: unknown;
+  try { devices = typeof value === 'string' ? JSON.parse(value) : value; } catch { return; }
+  if (!Array.isArray(devices)) return;
+  const ids = new Set<string>();
+  for (const value of devices) {
+    const device = record(value);
+    if (!device) return;
+    const id = device.id || device.name, type = device.type || 'REMOTE_CONTROL';
+    if (typeof id !== 'string' || !id.trim() || typeof type !== 'string') return;
+    if (type !== 'LOUNGE_SCREEN') ids.add(id);
+  }
+  return [...ids];
 }
 
 // These are foreign, minified page objects. All access remains inside one
@@ -88,6 +140,7 @@ interface PageWindow extends Window {
   _yttv?: Native;
   ytcfg?: { get(name: string): unknown };
   __youtubeTVPageAdapter?: boolean;
+  __youtubeTVNativeMedia?: boolean;
 }
 
 /** The configured receiver root excludes preview players; ambiguity is not proof. */
@@ -106,16 +159,18 @@ export async function installPageAdapter(page: PageWindow = window as PageWindow
   };
   const presence = new ControllerPresence();
   let system: { volume: number; muted: boolean } | undefined;
-  let owner: Native | undefined, nativePlayer: Native | undefined, x: Native | undefined;
+  let owner: Native | undefined, facade: Native | undefined, nativePlayer: Native | undefined, x: Native | undefined;
   let ready = false, intent: 'play' | 'pause' | undefined, lastPlayback = '';
-  let dispatchingMdx = false, suppressVolume = false;
+  let queueSnapshot: { videoId: string; hasNext: boolean } | undefined;
+  let invalidQueueResponse: Native | undefined, continuationPending = false, finalDeparture = false;
+  let bindings = NATIVE_BUILDS[YOUTUBE_BUILD]!;
+  let processingLoungeStatus = false, suppressVolume = false;
   const patchedPlayers = new WeakSet<object>();
   const attachedVideos = new Map<HTMLVideoElement, { volume: number; muted: boolean; changed: () => void }>();
   const restorations: (() => void)[] = [];
   let receiverRoot: HTMLElement | null = null, receiverRootId = '', observer: MutationObserver | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
   let updateLogicalVolume: (() => void) | undefined;
-  let updateMediaSession: (() => void) | undefined;
 
   function unity(video: HTMLVideoElement): void {
     if (video.volume !== 1) video.volume = 1;
@@ -178,6 +233,43 @@ export async function installPageAdapter(page: PageWindow = window as PageWindow
   function volume(event: VolumeEvent | undefined): void {
     if (event && !suppressVolume) emit(event);
   }
+  // The MDX receiver selects videoEntry.videoId (when supplied), videoId, or a listId.
+  // Empty queue updates and cue requests must not present the player.
+  function playlistIntent(parameters: Native): 'play' | 'pause' | undefined {
+    let videoId = parameters.videoId;
+    if (parameters.videoEntry) {
+      try { videoId = JSON.parse(parameters.videoEntry)?.videoId; } catch { videoId = undefined; }
+    }
+    if (!videoId && !parameters.listId) return;
+    if (parameters.playbackState === 'PAUSED' || parameters.playbackState === 'CUED') return 'pause';
+    if (parameters.playbackState === undefined || parameters.playbackState === 'PLAYING') return 'play';
+  }
+  function pair(launch: string, registerOnly: boolean): void {
+    const pairing = dialPairing(new URLSearchParams(launch));
+    if (!pairing) { diagnostic('unsupported-pairing-parameters'); return; }
+    const { code, theme, themeUrl, receiptUrl } = pairing;
+    const client = record(record(page.ytcfg?.get('INNERTUBE_CONTEXT'))?.client);
+    const receiverTheme = client?.theme === 'MUSIC' ? 'm' : 'cl';
+    const switchTheme = themeUrl && theme !== receiverTheme;
+    // After the last controller leaves, the native player can retain its previous
+    // playing/buffering state and queue until the next session starts.
+    const active = !registerOnly && switchTheme && (presence.hasControllers || (!finalDeparture && (
+      nativePlayer?.isPlaying === true || nativePlayer?.state === 3 || intent === 'play' || continuationPending)));
+    let failure: string | undefined;
+    if (registerOnly && (!theme || client?.theme !== (theme === 'm' ? 'MUSIC' : 'CLASSIC'))) {
+      failure = 'native-pairing-theme-mismatch';
+    } else if (switchTheme && !active) {
+      // Rust retains the code until the new theme's adapter has installed its hooks.
+      try { page.location.replace(themeUrl); return; } catch { failure = 'native-pairing-theme-launch-failed'; }
+    } else if (switchTheme && theme !== 'm') {
+      // Classic advertises Music sender compatibility. Music has no corresponding Classic sender support.
+      failure = 'native-pairing-theme-mismatch';
+    } else {
+      try { facade![bindings.pair](code); } catch { failure = 'native-pairing-registration-failed'; }
+    }
+    if (failure) diagnostic(failure);
+    if (receiptUrl) emit({ type: failure ? 'pair-failed' : 'pair-in-place', url: receiptUrl });
+  }
   function control(command: PageCommand): void {
     if (command.type === 'system-volume') {
       if (!Number.isFinite(command.volume) || command.volume < 0 || typeof command.muted !== 'boolean') return;
@@ -196,20 +288,15 @@ export async function installPageAdapter(page: PageWindow = window as PageWindow
       return;
     }
     if (command.type === 'pair') {
-      const parameters = new URLSearchParams(command.parameters);
-      if ((!parameters.get('pairingCode') && !parameters.get('reversePairingCode'))
-        || (parameters.has('theme') && parameters.get('theme') !== 'cl')) {
-        diagnostic('unsupported-pairing-parameters'); return;
-      }
-      parameters.set('theme', 'cl');
-      page.location.hash = '/?' + parameters.toString();
+      pair(command.parameters, command.registerOnly === true);
       return;
     }
     const action = command.type === 'toggle' ? nativePlayer?.isPlaying ? 'pause' : 'play' : command.type;
     if (action === 'seek') {
-      if (command.type === 'seek' && Number.isFinite(command.seconds) && command.seconds >= 0)
-        owner.Tb('seekTo', { newTime: String(command.seconds) });
-    } else if (['play', 'pause', 'next', 'previous'].includes(action)) owner.Tb(action, {});
+      if (command.type === 'seek' && Number.isFinite(command.seconds) && command.seconds >= 0
+        && (command.videoId === undefined || command.videoId === x?.op?.()))
+        owner[bindings.dispatch]('seekTo', { newTime: String(command.seconds) });
+    } else if (['play', 'pause', 'next', 'previous'].includes(action)) owner[bindings.dispatch](action, {});
   }
   page.addEventListener('message', event => {
     if (event.source !== page || event.origin !== page.location.origin || event.data?.channel !== 'youtube-tv:host') return;
@@ -241,16 +328,22 @@ export async function installPageAdapter(page: PageWindow = window as PageWindow
     throw new Error('Native bootstrap deadline exceeded');
   }
   try {
-    x = await bootstrapValue(() => {
-      const value = page._yttv;
-      return value?.As && value?.zJ && value?.vS ? value : undefined;
-    });
+    const runtime = await bootstrapValue(() => page._yttv);
     qualificationStage = 'native-build-unsupported';
     const urls = [...page.document.scripts].map(script => script.src);
     const builds = new Set(urls.map(url => url.match(/\/k=([^/]+)\/.*\/m=(?:base|main)(?:$|[,&])/)).filter(Boolean).map(match => match![1]));
     build = builds.size === 1 ? [...builds][0] : 'unknown';
-    if (build !== YOUTUBE_BUILD || !x?.As || !x?.zJ || !x?.vS || !x?.Yr || !x?.O || !x?.sp?.getInstance)
-      throw new Error('Unsupported page build');
+    const profile = NATIVE_BUILDS[build];
+    if (!profile) throw new Error('Unsupported page build');
+    bindings = profile;
+    // Read aliases through getters because lazy native modules populate the
+    // runtime after bootstrap. Do not add aliases to the foreign global object.
+    x = Object.create(runtime) as Native;
+    for (const [alias, name] of Object.entries(bindings.globals))
+      Object.defineProperty(x, alias, { get: () => runtime[name] });
+    qualificationStage = 'native-bootstrap-unavailable';
+    await bootstrapValue(() => x?.As && x?.zJ && x?.vS ? true : undefined);
+    if (!x?.Yr || !x?.O || !x?.sp?.getInstance) throw new Error('Unsupported page interface');
     qualificationStage = 'receiver-config-unavailable';
     const receiver = await bootstrapValue(() => {
       const configurations = record(page.ytcfg?.get('WEB_PLAYER_CONTEXT_CONFIGS'));
@@ -258,8 +351,9 @@ export async function installPageAdapter(page: PageWindow = window as PageWindow
       return typeof value?.rootElementId === 'string' && typeof value.jsUrl === 'string' ? value : undefined;
     });
     qualificationStage = 'receiver-player-unsupported';
+    const playerUrl = receiver?.jsUrl;
     if (typeof receiver?.rootElementId !== 'string'
-      || typeof receiver.jsUrl !== 'string' || !receiver.jsUrl.includes(`/s/player/${YOUTUBE_PLAYER_BUILD}/`))
+      || typeof playerUrl !== 'string' || !bindings.playerBuilds.some(hash => playerUrl.includes(`/s/player/${hash}/`)))
       throw new Error('Unsupported receiver player');
     receiverRootId = receiver.rootElementId;
     qualificationStage = 'receiver-root-unavailable';
@@ -270,14 +364,14 @@ export async function installPageAdapter(page: PageWindow = window as PageWindow
       managerTimer = setTimeout(() => reject(new Error('MDX bootstrap timeout')), 35_000);
     })]).finally(() => clearTimeout(managerTimer));
     qualificationStage = 'receiver-interface-unsupported';
-    const facade = manager.Cd();
+    facade = manager[bindings.facade]();
     owner = x.vS();
-    if (typeof facade?.Ze !== 'function' || typeof facade?.qM !== 'function'
-      || typeof owner?.Tb !== 'function' || typeof owner?.sendMessage !== 'function')
+    if (typeof facade?.[bindings.devices] !== 'function' || typeof facade?.[bindings.pair] !== 'function'
+      || typeof owner?.[bindings.dispatch] !== 'function' || typeof owner?.sendMessage !== 'function')
       throw new Error('Unsupported receiver shape');
     qualificationStage = 'volume-interface-unsupported';
     const mdxVolume = x.I.get(x.sWb), resolver = x.kk();
-    if (typeof mdxVolume?.ZI !== 'function' || typeof resolver?.resolveCommand !== 'function')
+    if (typeof mdxVolume?.[bindings.volume] !== 'function' || typeof resolver?.resolveCommand !== 'function')
       throw new Error('Unsupported volume shape');
     qualificationStage = 'native-hook-installation-failed';
     const bus = x.sp.getInstance();
@@ -289,32 +383,48 @@ export async function installPageAdapter(page: PageWindow = window as PageWindow
     subscribe('mdx-session:remoteConnected', () => { feedback(); });
     subscribe('mdx-session:remoteStatusChanged', data => {
       // A transport reset emits [] without a Lounge membership snapshot.
-      if (Array.isArray(data?.devices) && data.devices.length === 0 && !dispatchingMdx)
+      if (Array.isArray(data?.devices) && data.devices.length === 0 && !processingLoungeStatus)
         emit(presence.invalidate());
     });
 
-    const originalDispatch = owner.Tb;
-    replace(owner, 'Tb', function (this: Native, action: string, parameters: Native = {}) {
+    const originalDispatch = owner[bindings.dispatch];
+    replace(owner, bindings.dispatch, function (this: Native, action: string, parameters: Native = {}) {
       if (action === 'setVolume') { volume(mdxVolumeIntent(parameters)); feedback(); return; }
-      if (action === 'play') intent = 'play';
-      if (action === 'pause') intent = 'pause';
-      if (action === 'setPlaylist' && nativePlayer?.isPlaybackInitiated === false) intent = 'play';
-      // Joining an already controlled session and later Play remain observational
-      // until the real sender metadata contract is qualified. Never drop first.
-      const details = action === 'loungeStatus' ? jsonRecord(parameters.connectionEventDetails) : undefined;
-      dispatchingMdx = true;
-      try { return originalDispatch.call(this, action, parameters); }
-      finally {
-        dispatchingMdx = false;
+      const requested = action === 'setPlaylist' ? playlistIntent(parameters)
+        : action === 'play' || action === 'pause' ? action : undefined;
+      if (['setPlaylist', 'updatePlaylist', 'next', 'previous', 'stopVideo', 'setPlaylistMode', 'reloadWatchNext'].includes(action)) {
+        queueSnapshot = undefined;
+        try { invalidQueueResponse = x!.I.get(x!.lT)?.getWatchNextResponse(); } catch { /* No qualified queue yet. */ }
+      }
+      if (action === 'stopVideo' || action === 'pause') continuationPending = false;
+      // Preserve native playlist commands; pairing does not authorize suppressing
+      // an arbitrary first media request from an unidentified controller.
+      const wasProcessing = processingLoungeStatus;
+      processingLoungeStatus = wasProcessing || action === 'loungeStatus';
+      try {
+        const result = originalDispatch.call(this, action, parameters);
+        // WebKit can withhold the first decoded frame while its window is minimized.
+        // Present after native command acceptance; the player still reports actual playback.
+        if (requested) intent = requested;
+        if (requested === 'play') {
+          finalDeparture = false;
+          emit({ type: 'play-requested' });
+        }
+        return result;
+      } finally {
+        processingLoungeStatus = wasProcessing;
         if (action === 'loungeStatus') {
-          let snapshot: unknown;
-          try { snapshot = typeof parameters.devices === 'string' ? JSON.parse(parameters.devices) : parameters.devices; } catch { /* Unknown membership. */ }
-          if (!Array.isArray(snapshot)) emit(presence.invalidate());
+          // The facade also includes implicit retained associations. The wire snapshot,
+          // unlike a local transport reset, authoritatively lists active members.
+          const ids = loungeControllerIds(parameters.devices);
+          if (ids === undefined) emit(presence.invalidate());
           else {
-            const ids = facade.Ze().map((device: Native) => device.id).filter((id: unknown): id is string => typeof id === 'string');
-            const result = presence.observe(ids, explicitDeparture(details));
+            const result = presence.observe(ids);
             emit(result.observation);
-            if (result.final) emit({ type: 'final-disconnect' });
+            if (result.final) {
+              finalDeparture = true; intent = undefined; continuationPending = false;
+              emit({ type: 'final-disconnect' });
+            }
           }
         }
       }
@@ -327,9 +437,9 @@ export async function installPageAdapter(page: PageWindow = window as PageWindow
       }
       return originalSend.call(this, action, parameters);
     });
-    // In this build ZI is also called with 100 after disconnect. Real phone
+    // The native volume method is also called with 100 after disconnect. Real phone
     // requests are intercepted above; reset/initialization must not write the OS.
-    replace(mdxVolume, 'ZI', () => {});
+    replace(mdxVolume, bindings.volume, () => {});
     const resolve = resolver.resolveCommand;
     replace(resolver, 'resolveCommand', function (this: Native, command: Native, ...rest: unknown[]) {
       const action = volumeActionIntent(command?.volumeControlAction);
@@ -346,125 +456,110 @@ export async function installPageAdapter(page: PageWindow = window as PageWindow
 
     function patchPlayer(): void {
       const candidate = x!.I.get(x!.Hr);
-      if (typeof candidate?.nU !== 'function' || typeof candidate?.setVolume !== 'function') return;
+      if (typeof candidate?.[bindings.logicalVolume] !== 'function' || typeof candidate?.setVolume !== 'function') return;
       nativePlayer = candidate;
       if (patchedPlayers.has(candidate)) return;
       patchedPlayers.add(candidate);
-      const update = candidate.nU;
+      const update = candidate[bindings.logicalVolume];
       updateLogicalVolume = () => {
         if (system) update.call(candidate, { volume: Math.min(100, system.volume), muted: system.muted });
       };
-      replace(candidate, 'nU', () => updateLogicalVolume?.());
+      replace(candidate, bindings.logicalVolume, () => updateLogicalVolume?.());
       replace(candidate, 'setVolume', () => Promise.resolve());
       replace(candidate, 'mute', () => Promise.resolve());
       replace(candidate, 'unMute', () => Promise.resolve());
       const unsubscribe = candidate.onUserInitiatedTogglePlaying?.((paused: unknown) => {
         // The inspected source emits true for user pause and false for user play.
         if (paused === true) intent = 'pause';
-        else if (paused === false) intent = 'play';
+        else if (paused === false) { intent = 'play'; finalDeparture = false; }
       });
       if (typeof unsubscribe === 'function') restorations.push(unsubscribe);
       updateLogicalVolume();
     }
-    // This fingerprint has no first-party MediaSession handlers. Yield each
-    // action if the site subsequently installs one; the standard API has no getter.
-    function installMediaSession(): void {
-      const session = page.navigator?.mediaSession;
-      const Metadata = (page as unknown as { MediaMetadata?: typeof MediaMetadata }).MediaMetadata;
-      if (!session || typeof session.setActionHandler !== 'function' || !Metadata) return;
-      if (session.metadata || session.playbackState !== 'none') return;
-      const originalSet = session.setActionHandler.bind(session);
-      const actions = new Map<MediaSessionAction, MediaSessionActionHandler>();
-      const yielded = new Set<MediaSessionAction>();
-      const originalMetadata = session.metadata, originalState = session.playbackState;
-      let ownMetadata: MediaMetadata | null = null, metadataKey = '', ownState: MediaSessionPlaybackState | undefined;
-      let positionOwned = false;
-      replace(session as unknown as Native, 'setActionHandler', (action: MediaSessionAction, handler: MediaSessionActionHandler | null) => {
-        yielded.add(action); actions.delete(action); originalSet(action, handler);
-      });
-      const action = (name: MediaSessionAction, handler: MediaSessionActionHandler | undefined) => {
-        if (yielded.has(name)) return;
-        if (!handler) {
-          if (actions.delete(name)) originalSet(name, null);
-        } else if (!actions.has(name)) {
-          try { originalSet(name, handler); actions.set(name, handler); }
-          catch { diagnostic('media-session-action-unavailable'); }
-        }
-      };
-      restorations.push(() => {
-        for (const name of actions.keys()) originalSet(name, null);
-        if (session.metadata === ownMetadata) session.metadata = originalMetadata;
-        if (ownState && session.playbackState === ownState) session.playbackState = originalState;
-        if (positionOwned) session.setPositionState?.();
-      });
-      updateMediaSession = () => {
-        try {
-          const response = typeof x!.pp === 'function' ? x!.pp() : undefined;
-          const details = response?.videoDetails;
-          const current = typeof x!.op === 'function' ? x!.op() : undefined;
-          const active = !!current && details?.videoId === current && response?.playabilityStatus?.status === 'OK'
-            && nativePlayer?.isAdActive === false && nativePlayer.isPlaybackInitiated === true;
+    let previousTrack = '';
+    let playback: PageMediaTrack['playback'] | undefined;
+    function sampleMedia(): void {
+      try {
+        const response = typeof x!.pp === 'function' ? x!.pp() : undefined;
+        const details = response?.videoDetails;
+        const current = typeof x!.op === 'function' ? x!.op() : undefined;
+        const active = typeof current === 'string' && !!current && details?.videoId === current
+          && response?.playabilityStatus?.status === 'OK' && nativePlayer?.isAdActive === false
+          && nativePlayer.isPlaybackInitiated === true;
+        playback = !active ? undefined : nativePlayer!.isPlaying === true ? 'playing'
+          : nativePlayer!.state === 0 ? undefined : nativePlayer!.state === 2 ? 'paused' : playback;
+        let track: PageMediaTrack | null = null;
+        if (playback && active) {
           const lifecycle = x!.lT ? x!.I.get(x!.lT) : undefined;
-          const duration = nativePlayer?.getDuration?.(), position = nativePlayer?.getCurrentTime?.();
-          const seekable = active && typeof x!.fta === 'function' && x!.fta() === true
-            && Number.isFinite(duration) && duration > 0 && Number.isFinite(position) && position >= 0 && position <= duration;
-          action('play', active ? () => control({ type: 'play' }) : undefined);
-          action('pause', active ? () => control({ type: 'pause' }) : undefined);
-          action('nexttrack', active && lifecycle?.sv?.().type === 'allowedAndAvailable'
-            ? () => { intent = 'play'; control({ type: 'next' }); } : undefined);
-          action('previoustrack', active && lifecycle?.tv?.().type === 'allowedAndAvailable'
-            ? () => { intent = 'play'; control({ type: 'previous' }); } : undefined);
-          action('seekto', seekable ? event => {
-            const seconds = event.seekTime;
-            if (typeof seconds === 'number' && Number.isFinite(seconds) && seconds >= 0 && seconds <= nativePlayer!.getDuration())
-              control({ type: 'seek', seconds });
-          } : undefined);
-          const metadata = active && typeof details.title === 'string' && details.title.trim()
-            ? { title: details.title, ...(typeof details.author === 'string' ? { artist: details.author } : {}) } : undefined;
-          const key = JSON.stringify(metadata ?? null);
-          if (key !== metadataKey) {
-            // Do not overwrite metadata installed subsequently by the site.
-            if (session.metadata === ownMetadata) {
-              ownMetadata = metadata ? new Metadata(metadata) : null;
-              session.metadata = ownMetadata;
-            }
-            metadataKey = key;
+          const siteMetadata = page.navigator?.mediaSession?.metadata;
+          const title = typeof details.title === 'string' && details.title.trim() ? details.title : siteMetadata?.title ?? '';
+          const artist = typeof details.author === 'string' && details.author.trim() ? details.author : siteMetadata?.artist;
+          track = {
+            id: current, title, artist, playback,
+            canNext: lifecycle?.[bindings.next]?.().type === 'allowedAndAvailable',
+            canPrevious: lifecycle?.[bindings.previous]?.().type === 'allowedAndAvailable',
+            canSeek: false,
+          };
+          const video = receiverVideo(receiverRoot);
+          const domTimeline = video && Number.isFinite(video.duration) && video.duration > 0
+            && Number.isFinite(video.currentTime) && video.currentTime >= 0 && video.currentTime <= video.duration;
+          const duration = domTimeline ? video.duration : nativePlayer!.getDuration?.();
+          const seconds = domTimeline ? video.currentTime : nativePlayer!.getCurrentTime?.();
+          if (Number.isFinite(duration) && duration > 0 && Number.isFinite(seconds) && seconds >= 0 && seconds <= duration) {
+            const rate = video?.playbackRate, seekable = domTimeline ? video.seekable : undefined;
+            // A partial DVR/seekable window gives a timeline without promising whole-track seeking.
+            track.canSeek = (typeof x!.fta === 'function' && x!.fta() === true)
+              || !!(seekable && seekable.length === 1 && seekable.start(0) <= 0.25 && seekable.end(0) >= duration - 0.25);
+            track.position = { seconds, duration, rate: typeof rate === 'number' && Number.isFinite(rate) && rate > 0 ? rate : 1 };
           }
-          const state: MediaSessionPlaybackState = !active ? 'none' : nativePlayer!.isPlaying === true ? 'playing'
-            : nativePlayer!.state === 0 ? 'none' : nativePlayer!.state === 2 ? 'paused' : ownState ?? 'none';
-          session.playbackState = ownState = state;
-          if (seekable && typeof session.setPositionState === 'function') {
-            const rate = receiverVideo(receiverRoot)?.playbackRate;
-            session.setPositionState({ duration, position, playbackRate: typeof rate === 'number' && rate > 0 ? rate : 1 });
-            positionOwned = true;
-          } else if (positionOwned) { session.setPositionState?.(); positionOwned = false; }
-        } catch { diagnostic('media-session-update-unavailable'); }
-      };
+        }
+        const key = JSON.stringify(track);
+        if (key !== previousTrack) { emit({ type: 'media', track }); previousTrack = key; }
+      } catch { diagnostic('media-session-update-unavailable'); }
     }
     function sample(): void {
       if (!ready) return;
       try {
         patchPlayer(); attachVideos();
         if (!ready || !nativePlayer) return;
-        updateMediaSession?.();
+        if (page.__youtubeTVNativeMedia === true) sampleMedia();
         const state = nativePlayer.state;
+        let hasNext: boolean | undefined;
+        try {
+          const lifecycle = x!.I.get(x!.lT), response = lifecycle.getWatchNextResponse();
+          const videoId = x!.op(), current = response?.currentVideoEndpoint?.watchEndpoint?.videoId;
+          const complete = Array.isArray(response?.contents?.singleColumnWatchNextResults?.autoplay?.autoplay?.sets);
+          if (!videoId || queueSnapshot?.videoId !== videoId) queueSnapshot = undefined;
+          if (response && Object.keys(response).length) {
+            // Fresh response facts always supersede the previous queue. A queue
+            // edit cannot reuse the still-installed response from before it.
+            queueSnapshot = undefined;
+            const next = lifecycle.hasNext();
+            if (response !== invalidQueueResponse && typeof videoId === 'string' && !!videoId && current === videoId && complete
+              && nativePlayer.isAdActive === false && typeof next === 'boolean')
+              queueSnapshot = { videoId, hasNext: next };
+          }
+          // Native End clears WatchNext to {} before the next sample. Retain its
+          // matching queue facts, but always read autoplay and loop state afresh.
+          hasNext = queueContinuation({ responseMatches: !!queueSnapshot, responseComplete: !!queueSnapshot,
+            adActive: nativePlayer.isAdActive !== false, hasNext: queueSnapshot?.hasNext,
+            autoplayMode: x!.I.get(x!.CVb)?.[bindings.autoplayMode], loopMode: x!.LR ? x!.I.get(x!.LR)?.loopMode?.get?.() : undefined });
+        } catch {
+          queueSnapshot = undefined;
+          if (state === 0 && nativePlayer.hasPlaybackStarted === true) diagnostic('native-queue-end-unavailable');
+        }
         let phase: Extract<PageEvent, { type: 'playback' }>['phase'] | undefined;
         if (nativePlayer.isPlaying === true) phase = 'playing';
         else if (state === 3) phase = 'buffering';
         else if (state === 2) phase = 'paused';
         else if (state === 0 && nativePlayer.isAdActive === true) phase = 'buffering';
         else if (state === 0 && nativePlayer.hasPlaybackStarted === true) phase = 'ended';
-        else if (nativePlayer.isPlaybackInitiated === false && lastPlayback) phase = 'idle';
+        else if (nativePlayer.isPlaybackInitiated === false && lastPlayback) phase = continuationPending ? 'buffering' : 'idle';
         if (!phase) return;
-        let hasNext: boolean | undefined;
-        if (phase === 'ended') {
-          try {
-            const lifecycle = x!.I.get(x!.lT), response = lifecycle.getWatchNextResponse();
-            const current = response?.currentVideoEndpoint?.watchEndpoint?.videoId;
-            const complete = Array.isArray(response?.contents?.singleColumnWatchNextResults?.autoplay?.autoplay?.sets);
-            hasNext = queueContinuation({ responseMatches: !!current && current === x!.op(), responseComplete: complete,
-              adActive: nativePlayer.isAdActive !== false, hasNext: lifecycle.hasNext(), autoplayMode: x!.I.get(x!.CVb)?.I });
-          } catch { diagnostic('native-queue-end-unavailable'); }
+        if (phase === 'ended') continuationPending = hasNext !== false;
+        else {
+          hasNext = undefined;
+          if (phase === 'playing' || phase === 'paused' || phase === 'idle') continuationPending = false;
         }
         const intentional = (phase === 'playing' && intent === 'play') || (phase === 'paused' && intent === 'pause');
         const key = JSON.stringify({ phase, hasNext });
@@ -475,12 +570,15 @@ export async function installPageAdapter(page: PageWindow = window as PageWindow
         if (intentional) intent = undefined;
       } catch { unsupported('native-playback-observation-unavailable'); }
     }
-    installMediaSession();
     ready = true;
     observer = new MutationObserver(attachVideos);
     observer.observe(receiverRoot, { childList: true, subtree: true });
     emit({ type: 'ready', build, protocol: 'observing', detail: 'Initial-join playback attribution awaits two-phone qualification.' });
-    emit(presence.invalidate());
+    // A DIAL launch can connect before adapter setup. The qualified map holds
+    // active Lounge members and excludes the facade's retained associations.
+    const activeDevices = bindings.activeDevices ? owner[bindings.activeDevices] : undefined;
+    const initialIds = activeDevices instanceof Map ? loungeControllerIds([...activeDevices.values()]) : undefined;
+    emit(initialIds?.length ? presence.observe(initialIds).observation : presence.invalidate());
     sample();
     if (!ready) return;
     timer = setInterval(sample, 250);

@@ -11,26 +11,33 @@ permissions:
 jobs:
   linux:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          - builder: native
+            package: rpm
+          - builder: arm64
+            package: deb
     steps:
       - uses: actions/checkout@v7
-      - name: Build, test and package in Docker
+      - name: Build frontend
+        run: ./scripts/container.sh ${{ matrix.builder }} bash -ec 'npm ci && npm run build'
+      - name: Test frontend and native runtime
+        if: matrix.builder == 'native'
         run: |
-          ./scripts/container.sh bash -lc '
-            set -e
-            npm ci
-            node node_modules/electron/install.js
+          ./scripts/container.sh native bash -ec '
             npm run check
             npm test
-            npm run build
-            npm run test:desktop
-            npm run test:audio
-            npx electron-builder --linux --x64 --arm64 --publish never
+            cargo test --locked --release --manifest-path src-tauri/Cargo.toml
           '
+      - name: Build package
+        run: ./scripts/container.sh ${{ matrix.builder }} ./scripts/package.sh ${{ matrix.package }}
+      - name: Exercise the desktop runtime without network access
+        if: matrix.builder == 'native'
+        run: ./scripts/container.sh desktop-test bash -ec 'tests/native-desktop.sh "$CARGO_TARGET_DIR/release/youtube-tv"'
       - uses: actions/upload-artifact@v7
         with:
-          name: linux-packages
-          path: |
-            release/*.rpm
-            release/*.deb
+          name: youtube-tv-${{ matrix.builder }}
+          path: release/*.${{ matrix.package }}
           if-no-files-found: error

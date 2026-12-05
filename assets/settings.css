@@ -35,7 +35,5 @@ button:disabled, input:disabled, select:disabled { opacity: .6; cursor: default;
 output { font-weight: 400; float: right; margin-left: 8px; color: var(--muted); }
 details { border-top: 1px solid var(--border); margin-top: 14px; padding-top: 12px; }
 summary { cursor: pointer; font-weight: 550; }
-.diagnostics ul { padding-left: 20px; margin: 0; max-height: 180px; overflow-y: auto; overflow-wrap: anywhere; }
-.diagnostics li + li { margin-top: 5px; }
 .backend-fields { margin-top: 12px; }
 @media (max-width: 620px) { main { padding: 14px; } .fields, .checks { grid-template-columns: minmax(0, 1fr); } .save-bar { align-items: flex-start; } .card { padding: 14px; } }

@@ -1,0 +1,15 @@
+{
+  "productName": "YouTubeTV",
+  "version": "3.0.0-dev.23",
+  "identifier": "io.github.bobozaur.YouTubeTV",
+  "build": { "frontendDist": "../dist/tauri" },
+  "app": {
+    "windows": [],
+    "security": {
+      "capabilities": [
+        { "identifier": "local-settings", "windows": ["settings"], "permissions": [] }
+      ]
+    }
+  },
+  "bundle": { "active": false, "icon": ["../dist/tauri/icon.png"] }
+}

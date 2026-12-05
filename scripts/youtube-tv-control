@@ -1,4 +1,2 @@
 #!/bin/sh
-set -eu
-app_dir=$(dirname -- "$(readlink -f -- "$0")")
-ELECTRON_RUN_AS_NODE=1 exec "$app_dir/youtube-tv" "$app_dir/resources/app.asar/dist/control-client.cjs" "$@"
+exec /usr/bin/youtube-tv --control "$@"

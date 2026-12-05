@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+if [ "$1" = configure ]; then
+    update-alternatives --install /usr/bin/youtube-tv youtube-tv /opt/YouTubeTV/youtube-tv 100
+fi

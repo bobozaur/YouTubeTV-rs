@@ -1,35 +1,41 @@
-# Home Assistant TV control
+# TV power integration
 
-The receiver calls an existing serialized Home Assistant script with `command: On` or `command: Off`. The script remains responsible for physical TV control and confirming its result. A separate status entity reports confirmed on/standby, or unknown when the network alone cannot establish power state.
+Enable TV control and wake-on-play in Settings. The app requests On when actual playback starts or resumes and when a new explicit Play is accepted while already playing. Pairing, steady progress and buffering do not request power. Wake is asynchronous: unavailable TV control reports a diagnostic while playback, sleep inhibition and window presentation continue. No request is replayed merely because the GUI starts, Settings changes or a connection becomes available.
 
-Configure the Home Assistant URL, credential-file path, power-script entity and status entity in YouTubeTV Settings. Use the credentials of an account authorized for those entities. Keep the token file private to the desktop user, outside the repository. The receiver never changes the sleep-timer dropdown when waking for playback.
-
-## Explicit Off and sleep timers
-
-Add two optional fields, `origin` and `request_id`, to the existing power script. Immediately after validating its command, and before issuing any physical power command, emit:
-
-```yaml
-- event: youtube_tv_power_request
-  event_data:
-    entity_id: "{{ this.entity_id }}"
-    action: "{{ command | lower }}"
-    origin: "{{ origin | default('external', true) }}"
-    request_id: "{{ request_id | default('', true) }}"
-```
-
-Calls from the receiver include correlation values. Ordinary dashboard actions and sleep timers omit them and are treated as explicit user commands. This prevents a delayed status reply or desktop inhibition change from waking a TV after explicit Off. Route all explicit power controls through that script. Keep physical observation separate from command dispatch; a successful HTTP request is not proof the TV switched state.
-
-The optional selector-entity setting lets the receiver recognize existing dropdown Off actions immediately. The script event also covers repeated Off requests when the selector already says Off. Match the configured status-value strings to your sensor's values; the defaults include `On (responding)` and `Off (confirmed)`.
-
-## A desktop that controls HDMI-CEC directly
-
-For a receiver configured with the D-Bus backend, Home Assistant can call its per-user control helper over SSH:
+TV buttons and the packaged user helper provide plain On/Off:
 
 ```sh
-/opt/YouTubeTV/youtube-tv-control tv-off
 /opt/YouTubeTV/youtube-tv-control tv-on
+/opt/YouTubeTV/youtube-tv-control tv-off
 ```
 
-The helper uses the packaged runtime and a private user socket, so it needs no display environment or global Node installation. It sends the command through the receiver's TV policy, preserving explicit-Off precedence. Use the same operating-system user as the receiver. If the app is not running, the helper reports failure; an automation can then use that TV's existing direct CEC On/Off methods. Do not retry ambiguous IR toggles through a fallback.
+These require the receiver to be running as the same operating-system user. Its private user socket needs no display environment or global Node installation. CLI success means the configured backend operation completed; it does not universally confirm physical power. GUI `status` reports receiver readiness, not TV state. Power operations allow55 seconds and the TV-power CLI reply allows65 seconds; ordinary control/audio operations retain their shorter timeouts. An opposite request may wait behind a running operation, so a CLI timeout means completion is unknown, not that no power command was sent. There is no automatic retry.
 
-TV status can continue using the existing CEC service's read-only PowerStatus method. Disable the former unconditional idle/resume power script when enabling YouTubeTV's idle integration; two independent owners would defeat explicit-Off handling.
+Requests are serialized. Adjacent identical requests share one pending operation; an opposite request preserves ordering, and a later completed request is never cached as perceived TV state. Reconfiguration or Quit cancels undispatched work without issuing power. Already-dispatched operations cannot be undone. A later accepted Play may retry a failed wake; there is no automatic power retry.
+
+## Existing HDMI-CEC service
+
+The D-Bus backend calls configurable zero-argument On, Off and status methods. A blank SSH target uses local D-Bus; a configured target uses `busctl --host` and the System bus. Keep SSH identity, batch mode and trusted host keys in the calling user's normal SSH configuration. Method completion acknowledges that service's operation; its own documented contract determines whether it waited for physical confirmation. Use its read-only status for confirmed on/standby/unknown state.
+
+## Existing command helper
+
+Configure a JSON argument list, for example:
+
+```json
+{
+  "enabled": true,
+  "backend": "command",
+  "wakeOnPlay": true,
+  "command": { "argv": ["/path/to/power-helper", "--device", "configured-device"] }
+}
+```
+
+This is the `tv` section's power selection; keep its other backend settings when editing an existing file. The app appends exactly one literal argument: `on`, `off` or `status`. It runs the executable directly without a local shell. For SSH, use an existing restricted alias/remote helper in the argument list and keep credentials outside settings and the repository.
+
+The helper must exit0 and print one JSON object with `state` equal to `on`, `off` or `unknown`; optional `detail` is ignored. Power On must return `on`, and Off must return `off`, after whatever physical confirmation the helper promises. Unknown, a mismatched state, invalid output, timeout or nonzero exit fails the power operation. Status maps `off` to standby and preserves `unknown`. Power gets55 seconds; status gets10 seconds. Output and arguments are not copied into diagnostics. Reuse an existing helper's serialization, input selection and hardware timing instead of duplicating that policy in the app.
+
+## Home Assistant
+
+Configure the HA URL, private token-file path, power-script entity and status entity. The account needs ordinary access to that script and entity; there is no event subscription or administrator-only `call_service` permission requirement. The receiver calls `POST /api/services/script/turn_on` with the configured entity and `variables.command` set to `On` or `Off`. This endpoint acknowledges script dispatch, not physical completion. A separate status query reads the existing entity and maps known on/off values; unavailable/unrecognized values remain unknown. Match state-value settings to the existing sensor when needed.
+
+The app never changes a sleep-timer selector, intercepts HA intents or records manual-Off policy. Standalone desktop idle/resume and HA automation remain external; they must keep working after the receiver exits. Do not reroute those independent controls through an app that may be closed. The receiver still holds playback sleep inhibitors even with TV control disabled. Existing v1 `idleSeconds`, `pauseOnStandby`, `selectorEntity` and `intentEventType` settings are retired and safely ignored on load; a legacy `tv-policy.json` is unused.

@@ -1,27 +1,19 @@
 {
   "name": "youtube-tv",
-  "productName": "YouTubeTV",
-  "desktopName": "youtube-tv.desktop",
-  "version": "3.0.0-dev.1",
+  "version": "3.0.0-dev.23",
   "private": true,
   "description": "A configurable Linux YouTube TV receiver",
   "license": "MIT",
   "author": { "name": "YouTubeTV contributors", "email": "98585737+bobozaur@users.noreply.github.com" },
   "homepage": "https://github.com/bobozaur/YouTubeTV-rs",
-  "main": "dist/main.cjs",
   "engines": { "node": ">=24" },
   "scripts": {
-    "check": "tsc --noEmit",
-    "test": "tsc -p tsconfig.tests.json && node --test .cache/tests/tests/*.test.js",
-    "test:desktop": "bash scripts/desktop-test.sh",
-    "test:audio": "bash scripts/audio-test.sh",
-    "build": "node scripts/build.mjs",
-    "package": "npm run build && electron-builder --linux --publish never"
+    "check": "tsc",
+    "test": "tsc -p tsconfig.tests.json && node --test .cache/browser-tests/tests/*.test.js",
+    "build": "node scripts/build-frontend.mjs"
   },
-  "dependencies": { "@achingbrain/ssdp": "4.2.4" },
   "devDependencies": {
-    "electron": "45.3.2",
-    "electron-builder": "26.18.0",
+    "@types/node": "24.19.2",
     "esbuild": "0.28.2",
     "typescript": "7.0.2"
   }

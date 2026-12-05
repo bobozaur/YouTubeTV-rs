@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=YouTubeTV
+Comment=Watch YouTube on TV and control playback from a paired phone
+Exec=/usr/bin/youtube-tv
+Icon=youtube-tv
+Terminal=false
+Type=Application
+StartupNotify=true
+StartupWMClass=youtube-tv
+Categories=AudioVideo;Video;
+Keywords=YouTube;TV;Video;Cast;
