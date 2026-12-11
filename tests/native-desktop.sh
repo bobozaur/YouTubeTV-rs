@@ -10,4 +10,4 @@ fi
 # receiver webview independent of the host LAN and external YouTube services.
 test_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 binary=$(readlink -f -- "$1")
-exec dbus-run-session -- xvfb-run -a /usr/bin/python3 "$test_dir/native-desktop.py" "$binary"
+exec dbus-run-session -- /usr/bin/python3 "$test_dir/native-desktop.py" "$binary"

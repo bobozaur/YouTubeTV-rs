@@ -2,18 +2,16 @@ mod settings;
 
 use crate::{
     audio::{AudioState, SystemAudio},
-    config::{
-        self, Config, ConfigStore, ReceiverConfig, WindowBackend, WindowBounds, WindowConfig,
-    },
-    control::{Action, ControlServer, Reply},
+    config::{self, Config, ConfigStore, ReceiverIdentity},
     desktop,
     dial::{DialPage, DialServer},
+    hooks::PlaybackHook,
+    inhibit::PlaybackInhibitor,
     media,
     playback::{
-        MediaTrack, PageCommand, PageEvent, PageProtocol, PlaybackCoordinator, PlaybackEffects,
-        PlaybackObservation, PlaybackPhase, PlaybackWindowAction,
+        MediaTrack, PageCommand, PageEvent, PlaybackCoordinator, PlaybackEffects,
+        PlaybackObservation, PlaybackWindowAction,
     },
-    tv::{PlaybackInhibitor, TvPower},
     webview,
 };
 use serde_json::Value;
@@ -21,9 +19,9 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex,
+        Arc, Mutex,
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 use tauri::{AppHandle, Manager};
 use tokio::sync::{watch, Mutex as AsyncMutex};
@@ -38,10 +36,9 @@ struct Receiver {
     config_home: PathBuf,
     store: ConfigStore,
     config: Mutex<Config>,
-    active_backend: WindowBackend,
     updates: AsyncMutex<()>,
     audio: SystemAudio,
-    tv: TvPower,
+    on_play: Option<Arc<PlaybackHook>>,
     inhibitor: PlaybackInhibitor,
     playback: Mutex<PlaybackCoordinator>,
     pause_timer: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
@@ -49,7 +46,6 @@ struct Receiver {
     status: Mutex<Status>,
     page: DialPage,
     dial: AsyncMutex<Option<DialServer>>,
-    control: AsyncMutex<Option<ControlServer>>,
     quitting: AtomicBool,
 }
 
@@ -73,7 +69,6 @@ pub fn run(
             settings::settings_command,
             settings::settings_volume,
             settings::settings_mute,
-            settings::settings_output,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -81,12 +76,9 @@ pub fn run(
             let audio_log = handle.clone();
             let audio = SystemAudio::new(
                 audio_id,
-                config.audio.output_sink.clone(),
                 move |state| volume_feedback(&audio_app, &state),
                 move |message| report(&audio_log, &message),
-            )?;
-            let tv = TvPower::default();
-            tv.configure(&config.tv)?;
+            );
             let inhibit_log = handle.clone();
             let inhibitor = PlaybackInhibitor::new(move |message| report(&inhibit_log, &message));
             config::set_autostart(&config_home, config.autostart)?;
@@ -95,12 +87,11 @@ pub fn run(
                 config_home,
                 store,
                 config: Mutex::new(config.clone()),
-                active_backend: config.window.backend,
                 updates: AsyncMutex::new(()),
                 audio,
-                tv,
+                on_play: PlaybackHook::new(config.hooks.on_play.clone()).map(Arc::new),
                 inhibitor,
-                playback: Mutex::new(PlaybackCoordinator::new(config.window.hide_on_pause)),
+                playback: Mutex::new(PlaybackCoordinator::default()),
                 pause_timer: Mutex::new(None),
                 media,
                 status: Mutex::new(Status {
@@ -110,11 +101,10 @@ pub fn run(
                 }),
                 page: DialPage::default(),
                 dial: AsyncMutex::new(None),
-                control: AsyncMutex::new(None),
                 quitting: AtomicBool::new(false),
             });
             let window = webview::create(&handle)?;
-            desktop::install(&handle, &window, &config.window)?;
+            desktop::install(&handle, &window)?;
             let media_app = handle.clone();
             tauri::async_runtime::spawn(async move {
                 let commands = media_app.clone();
@@ -156,40 +146,33 @@ async fn start_services(app: &AppHandle) -> Result<(), String> {
         dial.port()
     );
     *state.dial.lock().await = Some(dial);
-    let handle = app.clone();
-    *state.control.lock().await = Some(
-        ControlServer::start(move |action| {
-            let handle = handle.clone();
-            async move {
-                if let Err(error) = action_request(&handle, action).await {
-                    return Reply::failure(error);
-                }
-                Reply::success(handle.state::<Receiver>().page.is_running())
-            }
-        })
-        .await
-        .map_err(|error| error.to_string())?,
-    );
     if let Err(error) = state.audio.read().await {
         report(app, &error);
     }
     Ok(())
 }
 
-async fn start_dial(app: &AppHandle, config: &ReceiverConfig) -> Result<DialServer, String> {
+async fn start_dial(app: &AppHandle, identity: &ReceiverIdentity) -> Result<DialServer, String> {
+    let name = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .filter(|hostname| !hostname.trim().is_empty())
+        .map_or_else(
+            || "YouTubeTV".into(),
+            |hostname| format!("YouTubeTV on {}", hostname.trim()),
+        );
     let handle = app.clone();
     DialServer::start(
-        &config.uuid,
-        &config.name,
-        config.port,
-        &config.interface_name,
+        &identity.uuid,
+        &name,
         app.state::<Receiver>().page.clone(),
-        move |parameters, register_only| {
-            send(
+        move |delivery| {
+            send_to_document(
                 &handle,
+                delivery.document,
                 &PageCommand::Pair {
-                    parameters,
-                    register_only,
+                    id: delivery.id.clone(),
+                    parameters: delivery.parameters.clone(),
+                    confirm_only: delivery.confirm_only,
                 },
             )
         },
@@ -199,11 +182,18 @@ async fn start_dial(app: &AppHandle, config: &ReceiverConfig) -> Result<DialServ
 }
 
 fn send(app: &AppHandle, command: &PageCommand) -> Result<(), String> {
+    if let Some(document) = app.state::<Receiver>().page.document() {
+        send_to_document(app, document, command)?;
+    }
+    Ok(())
+}
+
+fn send_to_document(app: &AppHandle, document: u32, command: &PageCommand) -> Result<(), String> {
     let window = app
         .get_webview_window("player")
         .ok_or("Receiver window is unavailable")?;
     let command = serde_json::to_value(command).map_err(|error| error.to_string())?;
-    webview::send(&window, &command).map_err(|error| error.to_string())
+    webview::send(&window, document, &command).map_err(|error| error.to_string())
 }
 
 fn volume_feedback(app: &AppHandle, state: &AudioState) {
@@ -246,15 +236,6 @@ fn refresh(app: &AppHandle) {
     }
 }
 
-pub fn window_config(app: &AppHandle) -> WindowConfig {
-    app.state::<Receiver>()
-        .config
-        .lock()
-        .unwrap()
-        .window
-        .clone()
-}
-
 fn ui(app: &AppHandle, f: impl FnOnce(&AppHandle) -> tauri::Result<()> + Send + 'static) {
     let handle = app.clone();
     if let Err(error) = app.run_on_main_thread(move || {
@@ -268,23 +249,27 @@ fn ui(app: &AppHandle, f: impl FnOnce(&AppHandle) -> tauri::Result<()> + Send + 
 
 fn apply(app: &AppHandle, effects: PlaybackEffects) {
     let state = app.state::<Receiver>();
-    if effects.wake {
-        let handle = app.clone();
-        tauri::async_runtime::spawn(async move {
-            if let Err(error) = handle.state::<Receiver>().tv.wake().await {
-                report(&handle, &error);
-            }
-        });
+    if effects.on_play {
+        eprintln!("[YouTubeTV] Playback confirmed");
+        if let Some(hook) = state.on_play.clone() {
+            let handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                match hook.run().await {
+                    Ok(()) => eprintln!("[YouTubeTV] onPlay hook finished"),
+                    Err(error) => report(&handle, &error),
+                }
+            });
+        }
     }
     if let Some(active) = effects.playing {
         state.inhibitor.set_playing(active);
     }
     match effects.window {
         Some(PlaybackWindowAction::Show) => {
-            ui(app, |app| desktop::show(app, &window_config(app), false))
+            let show_on_play = state.config.lock().unwrap().window.show_on_play;
+            ui(app, move |app| desktop::show(app, true, show_on_play));
         }
         Some(PlaybackWindowAction::Hide) => ui(app, desktop::hide),
-        Some(PlaybackWindowAction::Minimize) => ui(app, desktop::minimize),
         None => (),
     }
 }
@@ -329,66 +314,59 @@ pub fn on_page_event(app: &AppHandle, raw: Value) {
     if state.quitting.load(Ordering::Acquire) {
         return;
     }
-    match raw.get("type").and_then(Value::as_str) {
-        Some(
-            stage @ ("navigation"
-            | "redirect"
-            | "navigation-cancelled"
-            | "pair-in-place"
-            | "pair-failed"),
-        ) => {
-            if let Some(url) = raw.get("url").and_then(Value::as_str) {
-                match stage {
-                    "navigation" => state.page.navigate(url),
-                    "navigation-cancelled" => {
-                        state.page.cancel_navigation(url);
-                        return;
-                    }
-                    "redirect" => {
-                        state.page.redirect(url);
-                        return;
-                    }
-                    "pair-failed" => {
-                        state.page.pair_failed(url);
-                        return;
-                    }
-                    _ => {
-                        state.page.pair_in_place(url);
-                        return;
-                    }
-                }
+    match raw["type"].as_str() {
+        Some("navigation") => {
+            state.page.navigate();
+            return;
+        }
+        Some("navigation-cancelled") => {
+            state.page.cancel_navigation();
+            return;
+        }
+        Some("committed") => {
+            let document = raw["document"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok());
+            if let Some(url) = raw["url"].as_str() {
+                state.page.commit(document, url);
             }
         }
-        Some("offline") => state.page.page_ready(false),
+        Some("offline") => state.page.offline(),
         _ => {
-            let Ok(event) = serde_json::from_value::<PageEvent>(raw) else {
+            let Some(document) = raw["document"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+            else {
+                return;
+            };
+            if state.page.document() != Some(document) {
+                return;
+            }
+            let Ok(event) = serde_json::from_value::<PageEvent>(raw["event"].clone()) else {
                 return;
             };
             match event {
-                PageEvent::Ready {
-                    protocol,
-                    build,
-                    detail,
-                } => {
-                    let ready = protocol != PageProtocol::Unsupported;
-                    eprintln!("[YouTubeTV] TV client {build}: {protocol:?}");
-                    if let Some(detail) = detail {
-                        report(app, &detail);
-                    }
-                    state.page.page_ready(ready);
-                    if !ready {
-                        state.media.send_replace(None);
-                    }
-                    state.status.lock().unwrap().page = if ready {
-                        "Ready"
-                    } else {
-                        "YouTube compatibility update needed"
-                    };
+                PageEvent::Ready { build } => {
+                    eprintln!(
+                        "[YouTubeTV] TV document ready ({})",
+                        build.as_deref().unwrap_or("build ID unavailable")
+                    );
+                    // Load the current OS volume before DIAL can release a pairing code.
                     if let Some(audio) = state.audio.current() {
                         volume_feedback(app, &audio);
                     }
+                    if state.page.page_ready(document) {
+                        state.status.lock().unwrap().page = "Ready";
+                    }
+                }
+                PageEvent::PairResult { id, registered } => {
+                    if state.page.pair_result(document, &id, registered) && registered {
+                        eprintln!("[YouTubeTV] DIAL pairing registered");
+                    }
+                    return;
                 }
                 PageEvent::PlayRequested => {
+                    eprintln!("[YouTubeTV] Play requested");
                     let effects = state.playback.lock().unwrap().play_requested();
                     apply(app, effects);
                     return;
@@ -427,9 +405,7 @@ pub fn on_page_event(app: &AppHandle, raw: Value) {
                     state.status.lock().unwrap().controllers = known.then_some(count)
                 }
                 PageEvent::FinalDisconnect => {
-                    if let Err(error) = send(app, &PageCommand::Pause) {
-                        report(app, &error);
-                    }
+                    eprintln!("[YouTubeTV] Final controller departed");
                     let effects = state.playback.lock().unwrap().final_disconnect();
                     apply(app, effects);
                     state.media.send_replace(None);
@@ -472,7 +448,7 @@ pub fn desktop_action(app: &AppHandle, action: &str) {
     let command = match action {
         "show" => {
             state.playback.lock().unwrap().user_shown();
-            ui(app, |app| desktop::show(app, &window_config(app), true));
+            ui(app, |app| desktop::show(app, false, true));
             return;
         }
         "hide" | "manual-minimize" => {
@@ -505,73 +481,6 @@ pub fn desktop_action(app: &AppHandle, action: &str) {
     if let Err(error) = send(app, &command) {
         report(app, &error);
     }
-    if command == PageCommand::Pause {
-        ui(app, |app| {
-            observe(
-                app,
-                PlaybackObservation {
-                    phase: PlaybackPhase::Paused,
-                    intentional: true,
-                    has_next: None,
-                },
-            );
-            Ok(())
-        });
-    }
-}
-
-async fn action_request(app: &AppHandle, action: Action) -> Result<(), String> {
-    let state = app.state::<Receiver>();
-    match action {
-        Action::TvOn | Action::TvOff => {
-            if !state.config.lock().unwrap().tv.enabled {
-                return Err("TV integration is disabled".into());
-            }
-            if action == Action::TvOn {
-                state.tv.on().await
-            } else {
-                state.tv.off().await
-            }
-        }
-        Action::Quit => {
-            let handle = app.clone();
-            // The local client must receive its acknowledgement before its socket closes.
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                quit(&handle, 0);
-            });
-            Ok(())
-        }
-        Action::Status => Ok(()),
-        _ => {
-            desktop_action(app, action.as_str());
-            Ok(())
-        }
-    }
-}
-
-pub fn remember_bounds(app: &AppHandle, bounds: WindowBounds, display_id: Option<i32>) {
-    let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let state = handle.state::<Receiver>();
-        let _operation = state.updates.lock().await;
-        if state.quitting.load(Ordering::Acquire) {
-            return;
-        }
-        let mut config = state.config.lock().unwrap();
-        if config.window.display_id != display_id || config.window.bounds == Some(bounds) {
-            return;
-        }
-        let mut changed = config.clone();
-        changed.window.bounds = Some(bounds);
-        match state.store.save(&changed) {
-            Ok(()) => *config = changed,
-            Err(error) => {
-                drop(config);
-                report(&handle, &error.to_string());
-            }
-        }
-    });
 }
 
 fn quit(app: &AppHandle, code: i32) {
@@ -579,9 +488,11 @@ fn quit(app: &AppHandle, code: i32) {
     if state.quitting.swap(true, Ordering::AcqRel) {
         return;
     }
-    state.page.page_ready(false);
+    state.page.offline();
     state.audio.stop();
-    state.tv.stop();
+    if let Some(hook) = &state.on_play {
+        hook.stop();
+    }
     state.inhibitor.stop();
     if let Some(timer) = state.pause_timer.lock().unwrap().take() {
         timer.abort();
@@ -592,9 +503,6 @@ fn quit(app: &AppHandle, code: i32) {
         let _operation = state.updates.lock().await;
         if let Some(dial) = state.dial.lock().await.take() {
             dial.stop().await;
-        }
-        if let Some(control) = state.control.lock().await.take() {
-            control.stop().await;
         }
         handle.exit(code);
     });

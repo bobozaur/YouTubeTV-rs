@@ -5,7 +5,7 @@ WORKDIR /workspace
 FROM builder AS native-deps
 RUN apt-get update && apt-get install -y --no-install-recommends \
       libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
-      rpm dpkg-dev librsvg2-bin desktop-file-utils dbus-x11 xvfb xauth \
+      rpm dpkg-dev librsvg2-bin desktop-file-utils \
       pulseaudio pulseaudio-utils \
     && rm -rf /var/lib/apt/lists/*
 
@@ -46,5 +46,5 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm
 
 FROM native AS desktop-test
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      at-spi2-core python3-pyatspi x11-utils xdotool \
+      dbus-daemon at-spi2-core python3-pyatspi sway \
     && rm -rf /var/lib/apt/lists/*

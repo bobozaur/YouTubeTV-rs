@@ -374,16 +374,24 @@ class Sender {
       // Pairing can take longer on a cold receiver. A jump beyond elapsed wall time is still a seek.
       verify("JoinPositionAdvances", joined.position > before.position && joined.position <= before.position + (Date.now() - beforeTime) / 1000 + 5);
       verify("ExclusiveBeforeReplacement", exactMembers(a, [a, b]) && exactMembers(b, [a, b]));
+      // Selecting a video can leave the prior queue in place. Clear it explicitly before replacing it.
+      await b.command("clearPlaylist");
+      await waitFor("DeliberateClear", () => [a, b].every(sender => sender.state.queue.length === 0), { refresh: [a, b] });
+      checkpoint("B-cleared-queue");
+      verify("DeliberateClearEmptiesQueue", true);
+
       const revisions = [a.playbackRevision, b.playbackRevision];
-      await b.command("setPlaylist", { videoId: replacementVideo, videoIds: replacementVideo, currentIndex: 0 });
+      await b.command("setPlaylist", {
+        videoId: replacementVideo, videoIds: replacementVideo, currentIndex: 0, currentTime: 0,
+      });
       startedVideos.add(replacementVideo);
       await waitFor("ReplacedPlaybackAndQueue", () => [a, b].every((sender, index) =>
         sender.playbackRevision > revisions[index] && isPlaying(sender, replacementVideo)
         && sameQueue(sender.state.queue, [replacementVideo])), { timeout: 55_000, refresh: [a, b] });
-      checkpoint("B-deliberate-play");
+      checkpoint("B-replaced-queue");
       replaced = b.snapshot();
       verify("DeliberatePlayAppliesRequestedVideo", a.snapshot().video === videoAlias(replacementVideo) && replaced.video === videoAlias(replacementVideo));
-      verify("DeliberatePlayReplacesQueue", sameQueue(replaced.queue, [videoAlias(replacementVideo)]));
+      verify("DeliberateReplacementKeepsOnlyRequestedVideo", sameQueue(replaced.queue, [videoAlias(replacementVideo)]));
       verify("ReplacementVideoPlaying", isPlaying(b, replacementVideo));
     } else {
       checkpoint("B-connected");

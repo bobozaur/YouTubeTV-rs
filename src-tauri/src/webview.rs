@@ -12,7 +12,7 @@ use webkit2gtk::{
     glib::{self, prelude::*},
     LoadEvent, NetworkError, PermissionRequestExt, PolicyDecisionExt, PolicyError,
     ResponsePolicyDecision, ResponsePolicyDecisionExt, ScriptDialogType, SettingsExt,
-    URIRequestExt, URIResponseExt,
+    URIResponseExt,
     UserContentInjectedFrames::TopFrame,
     UserContentManagerExt, UserScript, UserScriptInjectionTime, WebView, WebViewExt,
 };
@@ -143,15 +143,21 @@ pub fn create(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     Ok(window)
 }
 
-pub fn send(window: &WebviewWindow, command: &Value) -> tauri::Result<()> {
-    // Navigation can commit between enqueue and execution. Check the recipient
-    // inside the same script that posts the command, particularly for pairing codes.
-    window.eval(format!(
-        r#"if (location.origin === 'https://www.youtube.com' &&
-                (location.pathname === '/tv' || location.pathname.startsWith('/tv/'))) {{
-                window.postMessage({{channel:'youtube-tv:host',command:{command}}},'https://www.youtube.com');
-            }}"#
-    ))
+pub fn send(window: &WebviewWindow, document: u32, command: &Value) -> tauri::Result<()> {
+    // Evaluate in the isolated world so a command queued for a prior document
+    // cannot reach a replacement page, even on the same origin.
+    let script = format!("globalThis.sendReceiverCommand?.({document},{command})");
+    window.with_webview(move |platform| evaluate(&platform.inner(), &script))
+}
+
+fn evaluate(view: &WebView, script: &str) {
+    view.evaluate_javascript(
+        script,
+        Some(WORLD),
+        None,
+        None::<&gtk::gio::Cancellable>,
+        |_| {},
+    );
 }
 
 fn configure_player(app: &AppHandle, view: &WebView) {
@@ -171,7 +177,6 @@ fn configure_player(app: &AppHandle, view: &WebView) {
     // related account popups. Only this view registers the receiver channel.
     let app_handle = app.clone();
     let receiver = view.downgrade();
-    let retry = recovery.clone();
     // Wry also listens to *all* ordinary script-message-received signals.
     // The reply channel is distinct; WebKit automatically replies with undefined.
     manager.connect_local(
@@ -185,10 +190,6 @@ fn configure_player(app: &AppHandle, view: &WebView) {
             {
                 if let Ok(value) = args[1].get::<javascriptcore::Value>() {
                     if let Ok(observation) = serde_json::from_str::<Value>(&value.to_string()) {
-                        if observation["type"] == "ready" {
-                            retry.delay.set(2);
-                            retry.cancel();
-                        }
                         on_page_event(&app_handle, observation);
                     }
                 }
@@ -197,10 +198,7 @@ fn configure_player(app: &AppHandle, view: &WebView) {
         },
     );
     if !manager.register_script_message_handler_with_reply(CHANNEL, Some(WORLD)) {
-        on_page_event(
-            app,
-            json!({"type":"diagnostic","code":"receiver-bridge-registration-failed"}),
-        );
+        eprintln!("[YouTubeTV] Receiver bridge registration failed");
         return;
     }
     manager.add_script(&UserScript::for_world(
@@ -219,40 +217,43 @@ fn configure_player(app: &AppHandle, view: &WebView) {
         &[],
     ));
     manager.add_script(&UserScript::new(
-        include_str!("../../assets/tauri-media.js"),
+        include_str!("../../dist/tauri/page.js"),
         TopFrame,
         UserScriptInjectionTime::Start,
         TV_PATHS,
         &[],
     ));
-    manager.add_script(&UserScript::new(
-        include_str!("../../dist/tauri/page.js"),
-        TopFrame,
-        UserScriptInjectionTime::End,
-        TV_PATHS,
-        &[],
-    ));
 
-    // On a page-initiated load WebKit's started signal can still expose the old
-    // document URI. Match the requested theme against the main resource instead.
+    let app_handle = app.clone();
+    let document = Cell::new(0_u32);
     let retry = recovery.clone();
-    let app_handle = app.clone();
-    view.connect_resource_load_started(move |view, resource, request| {
-        if view.main_resource().as_ref() != Some(resource) {
-            return;
-        }
-        if let Some(url) = request.uri().filter(|uri| uri.as_str() != "about:blank") {
+    view.connect_load_changed(move |view, event| match event {
+        LoadEvent::Started => {
             retry.cancel();
-            on_page_event(&app_handle, json!({"type":"navigation","url":url.as_str()}));
+            on_page_event(&app_handle, json!({"type":"navigation"}));
         }
-    });
-    let app_handle = app.clone();
-    view.connect_load_changed(move |view, event| {
-        if matches!(event, LoadEvent::Redirected | LoadEvent::Committed) {
-            if let Some(url) = view.uri().filter(|uri| uri.as_str() != "about:blank") {
-                on_page_event(&app_handle, json!({"type":"redirect","url":url.as_str()}));
+        LoadEvent::Committed => {
+            let url = view.uri().unwrap_or_default();
+            let id = Url::parse(&url).ok().filter(tv_page).map(|_| {
+                let id = document.get().wrapping_add(1);
+                document.set(id);
+                retry.delay.set(2);
+                id
+            });
+            on_page_event(
+                &app_handle,
+                json!({"type":"committed","document":id,"url":url.as_str()}),
+            );
+            if let Some(id) = id {
+                evaluate(
+                    view,
+                    &format!(
+                        "globalThis.receiverDocument = {id}; globalThis.activateReceiver?.({id})"
+                    ),
+                );
             }
         }
+        _ => {}
     });
     let retry = recovery.clone();
     let app_handle = app.clone();
@@ -275,14 +276,11 @@ fn configure_player(app: &AppHandle, view: &WebView) {
     });
     let retry = recovery.clone();
     let app_handle = app.clone();
-    view.connect_load_failed(move |view, _, uri, error| {
+    view.connect_load_failed(move |view, _, _, error| {
         if error.matches(NetworkError::Cancelled)
             || error.matches(PolicyError::FrameLoadInterruptedByPolicyChange)
         {
-            on_page_event(
-                &app_handle,
-                json!({"type":"navigation-cancelled","url":uri}),
-            );
+            on_page_event(&app_handle, json!({"type":"navigation-cancelled"}));
         } else {
             retry.schedule(&app_handle, view);
         }

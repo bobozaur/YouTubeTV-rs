@@ -7,245 +7,86 @@ use std::{
     sync::Mutex,
 };
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct Config {
     version: u8,
-    pub receiver: ReceiverConfig,
+    pub receiver: ReceiverIdentity,
+    #[serde(default = "enabled")]
     pub autostart: bool,
-    #[serde(default, deserialize_with = "default_on_null")]
-    pub audio: AudioConfig,
+    #[serde(default)]
     pub window: WindowConfig,
-    pub tv: TvConfig,
+    #[serde(default, skip_serializing_if = "HooksConfig::is_empty")]
+    pub hooks: HooksConfig,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReceiverConfig {
-    pub name: String,
+pub struct ReceiverIdentity {
     pub uuid: String,
-    pub port: u16,
-    pub interface_name: String,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AudioConfig {
-    pub output_sink: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowConfig {
+    #[serde(default = "enabled")]
     pub show_on_play: bool,
-    pub fullscreen_on_play: bool,
-    pub focus_on_play: bool,
-    pub hide_on_pause: bool,
-    pub backend: WindowBackend,
-    #[serde(
-        default,
-        deserialize_with = "nonnull_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub display_id: Option<i32>,
-    #[serde(
-        default,
-        deserialize_with = "nonnull_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub bounds: Option<WindowBounds>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum WindowBackend {
-    Auto,
-    Wayland,
-    X11,
+impl Default for WindowConfig {
+    fn default() -> Self {
+        Self { show_on_play: true }
+    }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
-pub struct WindowBounds {
-    pub x: i32,
-    pub y: i32,
-    pub width: u32,
-    pub height: u32,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TvConfig {
-    pub enabled: bool,
-    pub backend: TvBackend,
-    pub wake_on_play: bool,
-    #[serde(default, deserialize_with = "default_on_null")]
-    pub command: CommandTvConfig,
-    pub dbus: DbusTvConfig,
-    pub home_assistant: HomeAssistantTvConfig,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum TvBackend {
-    Dbus,
-    HomeAssistant,
-    Command,
+const fn enabled() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
-pub struct CommandTvConfig {
-    pub argv: Vec<String>,
+#[serde(default, rename_all = "camelCase")]
+pub struct HooksConfig {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub on_play: Vec<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DbusTvConfig {
-    pub service: String,
-    pub path: String,
-    pub interface: String,
-    pub bus: DbusBus,
-    #[serde(
-        default,
-        deserialize_with = "nonnull_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub ssh_host: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "nonnull_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub on_method: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "nonnull_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub off_method: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "nonnull_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub status_method: Option<String>,
-}
+impl HooksConfig {
+    fn is_empty(&self) -> bool {
+        self.on_play.is_empty()
+    }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DbusBus {
-    System,
-    Session,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HomeAssistantTvConfig {
-    pub url: String,
-    pub token_file: String,
-    pub power_script_entity: String,
-    pub status_entity: String,
-    #[serde(default = "default_on_values", deserialize_with = "resolve_on_values")]
-    pub on_values: Vec<String>,
-    #[serde(
-        default = "default_standby_values",
-        deserialize_with = "resolve_standby_values"
-    )]
-    pub standby_values: Vec<String>,
-}
-
-fn default_on_null<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Default + Deserialize<'de>,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
-}
-
-fn nonnull_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    T::deserialize(deserializer).map(Some)
-}
-
-fn default_on_values() -> Vec<String> {
-    vec!["on".into(), "On (responding)".into()]
-}
-
-fn default_standby_values() -> Vec<String> {
-    vec!["off".into(), "Off (confirmed)".into()]
-}
-
-fn resolve_on_values<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
-    Ok(Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_else(default_on_values))
-}
-
-fn resolve_standby_values<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<String>, D::Error> {
-    Ok(Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_else(default_standby_values))
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self
+            .on_play
+            .first()
+            .is_some_and(|program| program.trim().is_empty())
+            || self.on_play.iter().any(|argument| argument.contains('\0'))
+        {
+            return Err(ConfigError::Invalid("Invalid onPlay command argument list"));
+        }
+        Ok(())
+    }
 }
 
 impl Default for Config {
     fn default() -> Self {
-        let name = fs::read_to_string("/proc/sys/kernel/hostname")
-            .map(|hostname| format!("YouTubeTV on {}", hostname.trim_end_matches('\n')))
-            .unwrap_or_else(|_| "YouTubeTV".into());
         Self {
             version: 1,
-            receiver: ReceiverConfig {
-                name,
+            receiver: ReceiverIdentity {
                 uuid: Uuid::new_v4().to_string(),
-                port: 0,
-                interface_name: String::new(),
             },
-            autostart: false,
-            audio: AudioConfig::default(),
-            window: WindowConfig {
-                show_on_play: true,
-                fullscreen_on_play: true,
-                focus_on_play: true,
-                hide_on_pause: true,
-                backend: WindowBackend::Auto,
-                display_id: None,
-                bounds: None,
-            },
-            tv: TvConfig {
-                enabled: false,
-                backend: TvBackend::Dbus,
-                wake_on_play: true,
-                command: CommandTvConfig::default(),
-                dbus: DbusTvConfig {
-                    service: "com.home.HdmiCec".into(),
-                    path: "/com/home/HdmiCec/Tv".into(),
-                    interface: "com.home.HdmiCec.Power".into(),
-                    bus: DbusBus::System,
-                    ssh_host: None,
-                    on_method: None,
-                    off_method: None,
-                    status_method: None,
-                },
-                home_assistant: HomeAssistantTvConfig {
-                    url: String::new(),
-                    token_file: String::new(),
-                    power_script_entity: String::new(),
-                    status_entity: String::new(),
-                    on_values: default_on_values(),
-                    standby_values: default_standby_values(),
-                },
-            },
+            autostart: true,
+            window: WindowConfig::default(),
+            hooks: HooksConfig::default(),
         }
     }
 }
 
 impl Config {
-    pub fn from_value(value: Value) -> Result<Self, ConfigError> {
+    fn from_value(value: Value) -> Result<Self, ConfigError> {
         if value.get("version").and_then(Value::as_u64) != Some(1) {
             return Err(ConfigError::Invalid("Unsupported configuration version"));
         }
@@ -254,99 +95,117 @@ impl Config {
         Ok(config)
     }
 
-    pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.version != 1 {
-            return Err(ConfigError::Invalid("Unsupported configuration version"));
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.receiver.uuid.len() != 36 || Uuid::parse_str(&self.receiver.uuid).is_err() {
+            return Err(ConfigError::Invalid("Invalid receiver identity"));
         }
-        let receiver = &self.receiver;
-        validate_text(&receiver.name, 100, "Receiver name is invalid")?;
-        validate_text(&receiver.interface_name, 64, "Network interface is invalid")?;
-        if receiver.name.trim_matches(js_whitespace).is_empty()
-            || receiver.uuid.len() != 36
-            || Uuid::parse_str(&receiver.uuid).is_err()
-        {
-            return Err(ConfigError::Invalid("Invalid receiver name or identity"));
-        }
-        if (1..1024).contains(&receiver.port) {
-            return Err(ConfigError::Invalid(
-                "Discovery HTTP port must be 0 or at least 1024",
-            ));
-        }
-        if let Some(output) = &self.audio.output_sink {
-            validate_text(output, 512, "Audio output is invalid")?;
-            if output.is_empty() || output.starts_with('-') || output.chars().any(js_whitespace) {
-                return Err(ConfigError::Invalid("Invalid audio output"));
-            }
-        }
-        if let Some(bounds) = self.window.bounds {
-            if !(-100_000..=100_000).contains(&bounds.x)
-                || !(-100_000..=100_000).contains(&bounds.y)
-                || !(320..=32_768).contains(&bounds.width)
-                || !(200..=32_768).contains(&bounds.height)
-            {
-                return Err(ConfigError::Invalid("Window bounds are out of range"));
-            }
-        }
-        let tv = &self.tv;
-        if tv.command.argv.len() > 32 {
-            return Err(ConfigError::Invalid("TV command arguments are invalid"));
-        }
-        for argument in &tv.command.argv {
-            validate_text(argument, 4096, "TV command argument is invalid")?;
-        }
-        if tv.enabled
-            && tv.backend == TvBackend::Command
-            && !tv
-                .command
-                .argv
-                .first()
-                .is_some_and(|program| !program.trim_matches(js_whitespace).is_empty())
-        {
-            return Err(ConfigError::Invalid("TV helper command is required"));
-        }
-        let dbus = &tv.dbus;
-        for (value, error) in [
-            (Some(dbus.service.as_str()), "D-Bus service is invalid"),
-            (Some(dbus.path.as_str()), "D-Bus object is invalid"),
-            (Some(dbus.interface.as_str()), "D-Bus interface is invalid"),
-            (dbus.ssh_host.as_deref(), "D-Bus SSH target is invalid"),
-            (dbus.on_method.as_deref(), "D-Bus On method is invalid"),
-            (dbus.off_method.as_deref(), "D-Bus Off method is invalid"),
-            (
-                dbus.status_method.as_deref(),
-                "D-Bus status method is invalid",
-            ),
-        ] {
-            if let Some(value) = value {
-                validate_text(value, 512, error)?;
-            }
-        }
-        let ha = &tv.home_assistant;
-        validate_text(&ha.url, 2048, "Home Assistant URL is invalid")?;
-        validate_text(&ha.token_file, 4096, "Credential file is invalid")?;
-        validate_text(&ha.power_script_entity, 512, "TV power script is invalid")?;
-        validate_text(&ha.status_entity, 512, "TV status entity is invalid")?;
-        for values in [&ha.on_values, &ha.standby_values] {
-            if !(1..=16).contains(&values.len()) {
-                return Err(ConfigError::Invalid("TV state values are invalid"));
-            }
-            for value in values {
-                validate_text(value, 100, "TV state value is invalid")?;
-            }
-        }
-        Ok(())
+        self.hooks.validate()
     }
 }
 
-fn validate_text(value: &str, max: usize, error: &'static str) -> Result<(), ConfigError> {
-    if value.encode_utf16().count() > max || value.bytes().any(|byte| byte.is_ascii_control()) {
-        return Err(ConfigError::Invalid(error));
+// Carry forward the old automatic wake command as a plain playback hook.
+fn legacy_hooks(tv: &Value) -> Result<HooksConfig, &'static str> {
+    if tv["enabled"].as_bool() != Some(true) || tv["wakeOnPlay"].as_bool() == Some(false) {
+        return Ok(HooksConfig::default());
     }
-    Ok(())
+
+    let on_play = match tv["backend"].as_str() {
+        Some("command") => {
+            let mut argv: Vec<String> = serde_json::from_value(tv["command"]["argv"].clone())
+                .map_err(|_| "Invalid legacy TV helper")?;
+            if argv.is_empty() {
+                return Err("Missing legacy TV helper");
+            }
+            argv.push("on".into());
+            argv
+        }
+        Some("dbus") => legacy_dbus_command(&tv["dbus"])?,
+        Some("home-assistant") => return Err("Home Assistant TV settings require a machine hook"),
+        _ => return Err("Unrecognized legacy TV settings"),
+    };
+    let hooks = HooksConfig { on_play };
+    hooks.validate().map_err(|_| "Invalid legacy TV command")?;
+    Ok(hooks)
 }
 
-fn js_whitespace(character: char) -> bool {
-    character == '\u{feff}' || (character != '\u{85}' && character.is_whitespace())
+fn legacy_dbus_command(dbus: &Value) -> Result<Vec<String>, &'static str> {
+    let mut argv = vec!["busctl".into()];
+    match dbus["bus"].as_str() {
+        Some("system") => argv.push("--system".into()),
+        Some("session") => argv.push("--user".into()),
+        _ => return Err("Invalid legacy TV bus"),
+    }
+    if let Some(host) = dbus["sshHost"]
+        .as_str()
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+    {
+        if dbus["bus"] != "system" || host.starts_with('-') || host.contains(char::is_whitespace) {
+            return Err("Invalid legacy TV SSH target");
+        }
+        argv.push(format!("--host={host}"));
+    }
+    argv.extend(["--".into(), "call".into()]);
+    for key in ["service", "path", "interface"] {
+        argv.push(
+            dbus[key]
+                .as_str()
+                .filter(|text| !text.is_empty())
+                .ok_or("Incomplete legacy TV service")?
+                .into(),
+        );
+    }
+    argv.push(dbus["onMethod"].as_str().unwrap_or("PowerOn").into());
+    Ok(argv)
+}
+
+fn migrate_settings(value: &mut Value, config: &mut Config) -> Result<bool, ConfigError> {
+    let mut changed = false;
+    if let Some(tv) = value.get("tv") {
+        let migration = if value.get("hooks").is_some() {
+            Ok(config.hooks.clone())
+        } else {
+            legacy_hooks(tv)
+        };
+        match migration {
+            Ok(hooks) => {
+                if !hooks.is_empty() {
+                    value["hooks"] = serde_json::to_value(&hooks)?;
+                }
+                config.hooks = hooks;
+                value.as_object_mut().unwrap().remove("tv");
+                changed = true;
+            }
+            Err(error) => {
+                eprintln!(
+                    "[YouTubeTV] {error}. Set hooks.onPlay in settings.json to migrate TV wake."
+                );
+            }
+        }
+    }
+
+    for (section, keys) in [
+        ("receiver", &["name", "interfaceName", "port"][..]),
+        ("hooks", &["tvOn", "tvOff"][..]),
+        (
+            "window",
+            &[
+                "backend",
+                "displayId",
+                "bounds",
+                "fullscreenOnPlay",
+                "focusOnPlay",
+                "hideOnPause",
+            ][..],
+        ),
+    ] {
+        if let Some(object) = value.get_mut(section).and_then(Value::as_object_mut) {
+            for key in keys {
+                changed |= object.remove(*key).is_some();
+            }
+        }
+    }
+    Ok(changed)
 }
 
 #[derive(Debug)]
@@ -407,7 +266,15 @@ impl ConfigStore {
             .lock()
             .map_err(|_| ConfigError::Invalid("Settings store is unavailable"))?;
         match self.read()? {
-            Some(value) => Config::from_value(value),
+            Some(mut value) => {
+                let mut config = Config::from_value(value.clone())?;
+                if migrate_settings(&mut value, &mut config)? {
+                    if let Err(error) = self.write(value) {
+                        eprintln!("[YouTubeTV] Could not write migrated settings: {error}");
+                    }
+                }
+                Ok(config)
+            }
             None => {
                 let config = Config::default();
                 config.validate()?;
@@ -427,8 +294,9 @@ impl ConfigStore {
         let Some(mut current) = self.read()? else {
             return self.write(replacement);
         };
-        let previous = Config::from_value(current.clone())?;
-        if &previous == config {
+        let mut previous = Config::from_value(current.clone())?;
+        let migrated = migrate_settings(&mut current, &mut previous)?;
+        if !migrated && &previous == config {
             return Ok(());
         }
         merge_settings(&mut current, replacement, &serde_json::to_value(previous)?);
@@ -451,9 +319,7 @@ impl ConfigStore {
     }
 }
 
-// Keep unrecognized keys on disk for existing installations and rollback. Use
-// the previous typed settings to identify cleared fields, including options
-// omitted from the new v1 document.
+// Keep unrelated fields from older installations when saving the preferences.
 fn merge_settings(current: &mut Value, replacement: Value, previous: &Value) {
     match (current, replacement) {
         (Value::Object(current), Value::Object(replacement)) => {
@@ -540,48 +406,91 @@ mod tests {
     use super::*;
 
     #[test]
-    fn existing_settings_keep_identity_and_legacy_fields_through_edits() {
+    fn legacy_command_survives_migration_and_preference_edits() {
         let directory = tempdir().unwrap();
         let path = directory.path().join("settings.json");
         let mut original = serde_json::to_value(Config::default()).unwrap();
-        original["tv"]["idleSeconds"] = json!(300);
-        original["tv"]["dbus"]["sshHost"] = json!("controller-alias");
-        original["tv"]["homeAssistant"]["intentEventType"] = json!("old_event");
-        original["window"]["displayId"] = json!(123);
+        original["receiver"]["name"] = json!("Old name");
+        original["receiver"]["port"] = json!(12345);
+        original["autostart"] = json!(false);
+        original["window"] = json!({"showOnPlay":false, "displayId":123, "backend":"x11"});
+        original["tv"] = json!({
+            "enabled":true, "wakeOnPlay":true, "backend":"command",
+            "command":{"argv":["/path/to/helper", "extra argument"]},
+        });
         original["profile"] = json!({"choice": "classic"});
-        let original_bytes = serde_json::to_vec(&original).unwrap();
-        fs::write(&path, &original_bytes).unwrap();
+        fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
 
         let store = ConfigStore::new(path.clone());
         let mut config = store.load().unwrap();
-        let identity = config.receiver.uuid.clone();
-        assert_eq!(config.tv.dbus.ssh_host.as_deref(), Some("controller-alias"));
-        assert!(serde_json::to_value(&config)
-            .unwrap()
-            .get("profile")
-            .is_none());
-        store.save(&config).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), original_bytes);
-
-        config.receiver.name = "Updated receiver".into();
-        config.tv.dbus.ssh_host = None;
-        config.window.display_id = None;
+        assert!(!config.autostart);
+        assert!(!config.window.show_on_play);
+        assert_eq!(
+            config.hooks.on_play,
+            ["/path/to/helper", "extra argument", "on"]
+        );
+        config.window.show_on_play = true;
         store.save(&config).unwrap();
         assert_eq!(store.load().unwrap(), config);
-        assert_eq!(store.load().unwrap().receiver.uuid, identity);
         let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(saved["profile"], original["profile"]);
-        assert_eq!(saved["tv"]["idleSeconds"], original["tv"]["idleSeconds"]);
         assert_eq!(
-            saved["tv"]["homeAssistant"],
-            original["tv"]["homeAssistant"]
+            saved["receiver"],
+            json!({"uuid":original["receiver"]["uuid"]})
         );
-        assert!(saved["tv"]["dbus"].get("sshHost").is_none());
-        assert!(saved["window"].get("displayId").is_none());
+        assert_eq!(saved["window"], json!({"showOnPlay":true}));
+        assert_eq!(saved["profile"], original["profile"]);
+        assert!(saved.get("tv").is_none());
+        assert_eq!(
+            saved["hooks"],
+            json!({"onPlay":["/path/to/helper", "extra argument", "on"]})
+        );
         assert_eq!(
             fs::metadata(path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn legacy_dbus_uses_the_same_destination_and_respects_disabled_automatic_wake() {
+        let mut tv = json!({
+            "enabled":true, "wakeOnPlay":true, "backend":"dbus",
+            "dbus":{
+                "bus":"system", "service":"org.example.Cec", "path":"/org/example/Cec",
+                "interface":"org.example.Cec.Power", "sshHost":"host-alias",
+            }
+        });
+        assert_eq!(
+            legacy_hooks(&tv).unwrap().on_play,
+            [
+                "busctl",
+                "--system",
+                "--host=host-alias",
+                "--",
+                "call",
+                "org.example.Cec",
+                "/org/example/Cec",
+                "org.example.Cec.Power",
+                "PowerOn",
+            ]
+        );
+        tv["wakeOnPlay"] = json!(false);
+        assert!(legacy_hooks(&tv).unwrap().is_empty());
+    }
+
+    #[test]
+    fn existing_play_hook_survives_removal_of_the_manual_commands() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let mut original = serde_json::to_value(Config::default()).unwrap();
+        original["hooks"] = json!({
+            "onPlay":["/path/to/play"], "tvOn":["/path/to/on"], "tvOff":["/path/to/off"],
+        });
+        fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+
+        let config = ConfigStore::new(path.clone()).load().unwrap();
+        assert_eq!(config.hooks.on_play, ["/path/to/play"]);
+        let saved: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved["hooks"], json!({"onPlay":["/path/to/play"]}));
     }
 
     #[test]
@@ -591,7 +500,9 @@ mod tests {
         let store = ConfigStore::new(path.clone());
         let config = store.load().unwrap();
         assert_eq!(store.load().unwrap(), config);
-        assert!(!config.tv.enabled);
+        assert!(config.autostart);
+        assert!(config.window.show_on_play);
+        assert!(config.hooks.is_empty());
 
         fs::write(&path, "{broken").unwrap();
         assert!(store.load().is_err());
@@ -600,27 +511,14 @@ mod tests {
     }
 
     #[test]
-    fn settings_edits_reject_invalid_native_arguments_and_values() {
-        let valid = serde_json::to_value(Config::default()).unwrap();
-        for (path, replacement) in [
-            ("/autostart", json!("true")),
-            ("/receiver/name", json!("receiver\nheader: x")),
-            ("/receiver/port", json!(80)),
-            ("/audio/outputSink", json!("--invalid")),
-            ("/tv/command/argv", json!("shell words")),
-            ("/tv/command/argv", json!(["helper\nargument"])),
-            ("/tv/command/argv", json!(vec!["argument"; 33])),
-        ] {
-            let mut invalid = valid.clone();
-            *invalid.pointer_mut(path).unwrap() = replacement;
-            assert!(Config::from_value(invalid).is_err(), "accepted {path}");
+    fn hook_values_are_literal_argument_lists_with_a_program() {
+        let mut valid = serde_json::to_value(Config::default()).unwrap();
+        for argv in [json!("shell words"), json!([" "]), json!(["helper", "\0"])] {
+            valid["hooks"] = json!({"onPlay":argv});
+            assert!(Config::from_value(valid.clone()).is_err());
         }
-        let mut command = valid;
-        command["tv"]["enabled"] = json!(true);
-        command["tv"]["backend"] = json!("command");
-        assert!(Config::from_value(command.clone()).is_err());
-        command["tv"]["command"]["argv"] = json!(["ssh", "controller-alias", "power-helper"]);
-        assert!(Config::from_value(command).is_ok());
+        valid["hooks"] = json!({"onPlay":["helper", "argument with spaces", ""]});
+        assert!(Config::from_value(valid).is_ok());
     }
 
     #[test]

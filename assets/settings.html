@@ -11,7 +11,7 @@
 <body>
   <main>
     <header>
-      <div><h1>YouTubeTV</h1><p class="subtle">Settings for this user on this device.</p></div>
+      <h1>YouTubeTV Settings</h1>
       <button id="refresh" type="button">Refresh</button>
     </header>
     <p id="feedback" role="status" aria-live="polite">Loading settings…</p>
@@ -22,84 +22,20 @@
         <button type="button" data-command="play">Play</button>
         <button type="button" data-command="pause">Pause</button>
       </div>
-      <div class="fields audio-fields">
-        <div class="field">
-          <label for="audio-output">Playback output</label>
-          <select id="audio-output" aria-describedby="audio-output-help"></select>
-          <small id="audio-output-help">Routes YouTubeTV only. Other applications and the system default stay unchanged.</small>
-        </div>
-        <div class="field">
-          <label for="audio-volume">System volume <output id="audio-volume-value" for="audio-volume">Unavailable</output></label>
-          <input id="audio-volume" type="range" min="0" max="100" step="1" disabled>
-          <label class="check"><input id="audio-muted" type="checkbox" disabled> Mute system output</label>
-        </div>
+      <div class="field">
+        <label for="audio-volume">System volume <output id="audio-volume-value" for="audio-volume">Unavailable</output></label>
+        <input id="audio-volume" type="range" min="0" max="100" step="1" disabled>
+        <label class="check"><input id="audio-muted" type="checkbox" disabled> Mute system output</label>
       </div>
-      <p id="audio-note" class="subtle">Audio controls change the system output, including other applications.</p>
+      <p id="audio-note" class="subtle">Choose your audio output in Linux Sound settings.</p>
     </section>
     <form id="settings-form">
       <fieldset class="card">
-        <legend>Receiver</legend>
-        <div class="fields">
-          <div class="field"><label for="receiver-name">Receiver name</label><input id="receiver-name" maxlength="100" required autocomplete="off"></div>
-          <div class="field"><label for="receiver-interface">Network interface</label><input id="receiver-interface" maxlength="64" placeholder="Automatic" autocomplete="off" spellcheck="false"><small>Leave empty to choose automatically.</small></div>
-          <div class="field"><label for="receiver-port">Discovery HTTP port</label><input id="receiver-port" type="number" min="0" max="65535" step="1" required><small>0 chooses a port automatically; a fixed port must be at least 1024.</small></div>
-        </div>
-        <label class="check"><input id="autostart" type="checkbox"> Start hidden in the tray when I log in</label>
+        <legend>Preferences</legend>
+        <label class="check"><input id="autostart" type="checkbox" disabled> Start hidden in the tray when I log in</label>
+        <label class="check"><input id="show-on-play" type="checkbox" disabled> Show on playback</label>
       </fieldset>
-      <fieldset class="card">
-        <legend>Window</legend>
-        <div class="checks">
-          <label class="check"><input id="show-on-play" type="checkbox"> Show on playback</label>
-          <label class="check"><input id="fullscreen-on-play" type="checkbox"> Fullscreen on playback</label>
-          <label class="check"><input id="focus-on-play" type="checkbox"> Request focus on playback</label>
-          <label class="check"><input id="hide-on-pause" type="checkbox"> Hide when paused</label>
-        </div>
-        <div class="fields">
-          <div class="field"><label for="window-backend">Window backend</label><select id="window-backend"><option value="auto">Automatic</option><option value="wayland">Wayland</option><option value="x11">X11 / Xwayland</option></select><small>A change may require an application restart.</small></div>
-          <div class="field"><label for="window-display">Playback display</label><select id="window-display"><option value="">Automatic</option></select><small>The desktop controls whether focus and window placement requests are honored.</small></div>
-        </div>
-      </fieldset>
-      <fieldset class="card">
-        <legend>TV power</legend>
-        <label class="check"><input id="tv-enabled" type="checkbox"> Enable TV power integration</label>
-        <p class="subtle">Playback inhibits desktop sleep, including while hidden. TV On can run when playback starts or resumes; desktop idle automation stays independent.</p>
-        <div id="tv-options" hidden>
-          <div class="fields">
-            <div class="field"><label for="tv-backend">TV control</label><select id="tv-backend"><option value="dbus">D-Bus HDMI-CEC</option><option value="home-assistant">Home Assistant</option><option value="command">Existing power helper</option></select></div>
-          </div>
-          <div class="checks">
-            <label class="check"><input id="tv-wake-on-play" type="checkbox"> Turn TV On when playback starts or resumes</label>
-          </div>
-          <div id="tv-dbus" class="backend-fields">
-            <details><summary>D-Bus connection</summary>
-              <div class="fields">
-                <div class="field"><label for="dbus-bus">Bus</label><select id="dbus-bus"><option value="system">System</option><option value="session">User session</option></select></div>
-                <div class="field"><label for="dbus-ssh-host">SSH target (optional)</label><input id="dbus-ssh-host" maxlength="512" autocomplete="off" spellcheck="false" aria-describedby="dbus-ssh-note"><small id="dbus-ssh-note">Leave blank for local D-Bus. SSH requires the System bus and uses your normal SSH configuration.</small></div>
-                <div class="field"><label for="dbus-service">Service</label><input id="dbus-service" autocomplete="off" spellcheck="false"></div>
-                <div class="field"><label for="dbus-path">Object path</label><input id="dbus-path" autocomplete="off" spellcheck="false"></div>
-                <div class="field"><label for="dbus-interface">Interface</label><input id="dbus-interface" autocomplete="off" spellcheck="false"></div>
-                <div class="field"><label for="dbus-on-method">On method</label><input id="dbus-on-method" placeholder="PowerOn" autocomplete="off" spellcheck="false"></div>
-                <div class="field"><label for="dbus-off-method">Off method</label><input id="dbus-off-method" placeholder="PowerOff" autocomplete="off" spellcheck="false"></div>
-                <div class="field"><label for="dbus-status-method">Status method</label><input id="dbus-status-method" placeholder="PowerStatus" autocomplete="off" spellcheck="false"></div>
-              </div>
-            </details>
-          </div>
-          <div id="tv-command" class="backend-fields" hidden>
-            <div class="field"><label for="tv-command-argv">Helper command (JSON argument list)</label><input id="tv-command-argv" autocomplete="off" spellcheck="false"><small>The helper receives on, off or status as its final argument and must report confirmed power state as JSON.</small></div>
-          </div>
-          <div id="tv-home-assistant" class="backend-fields" hidden>
-            <div class="fields">
-              <div class="field"><label for="ha-url">Home Assistant URL</label><input id="ha-url" type="url" placeholder="https://home-assistant.example" autocomplete="off" spellcheck="false"></div>
-              <div class="field"><label for="ha-token-file">Token file path</label><input id="ha-token-file" placeholder="/path/to/private/token" autocomplete="off" spellcheck="false"><small>The token stays in its private file. Enter its path here, not the token.</small></div>
-              <div class="field"><label for="ha-power-script">Power script entity</label><input id="ha-power-script" placeholder="script.tv_power" autocomplete="off" spellcheck="false"></div>
-              <div class="field"><label for="ha-status-entity">Observed status entity</label><input id="ha-status-entity" placeholder="binary_sensor.tv_status" autocomplete="off" spellcheck="false"></div>
-            </div>
-            <p class="subtle">Uses ordinary power-script and status permissions. Waking does not change Home Assistant sleep timers.</p>
-          </div>
-          <div class="actions"><button id="tv-on" type="button" data-command="tv-on">TV On</button><button id="tv-off" type="button" data-command="tv-off">TV Off</button><small>Uses the currently saved TV settings.</small><small id="tv-power-status" role="status" hidden></small></div>
-        </div>
-      </fieldset>
-      <div class="save-bar"><span id="dirty-state" class="subtle">No unsaved changes</span><button id="save" type="submit" class="primary">Save settings</button></div>
+      <button id="save" type="submit" class="primary" disabled>Save settings</button>
     </form>
   </main>
 </body>

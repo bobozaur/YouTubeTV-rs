@@ -1,21 +1,11 @@
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub(crate) enum PageProtocol {
-    Qualified,
-    Observing,
-    Unsupported,
-}
-
 #[derive(Debug, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub(crate) enum PageEvent {
     Ready {
-        build: String,
-        protocol: PageProtocol,
-        detail: Option<String>,
+        build: Option<String>,
     },
     Playback(PlaybackObservation),
     PlayRequested,
@@ -31,6 +21,10 @@ pub(crate) enum PageEvent {
         count: u32,
         known: bool,
     },
+    PairResult {
+        id: String,
+        registered: bool,
+    },
     FinalDisconnect,
     Diagnostic {
         code: String,
@@ -41,9 +35,10 @@ pub(crate) enum PageEvent {
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub(crate) enum PageCommand {
     Pair {
+        id: String,
         parameters: String,
-        #[serde(rename = "registerOnly", skip_serializing_if = "std::ops::Not::not")]
-        register_only: bool,
+        #[serde(rename = "confirmOnly", skip_serializing_if = "std::ops::Not::not")]
+        confirm_only: bool,
     },
     Play,
     Pause,
@@ -114,19 +109,18 @@ pub(crate) struct PlaybackObservation {
 pub(crate) struct PlaybackEffects {
     pub(crate) playing: Option<bool>,
     pub(crate) window: Option<PlaybackWindowAction>,
-    pub(crate) wake: bool,
+    pub(crate) on_play: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PlaybackWindowAction {
     Show,
     Hide,
-    Minimize,
 }
 
 /// Owns playback presentation and inhibition. The desktop applies effects and drives `tick`.
+#[derive(Default)]
 pub(crate) struct PlaybackCoordinator {
-    hide_on_pause: bool,
     inhibited: bool,
     allow_show: bool,
     final_session: bool,
@@ -134,20 +128,6 @@ pub(crate) struct PlaybackCoordinator {
 }
 
 impl PlaybackCoordinator {
-    pub(crate) fn new(hide_on_pause: bool) -> Self {
-        Self {
-            hide_on_pause,
-            inhibited: false,
-            allow_show: false,
-            final_session: false,
-            pending_stop: None,
-        }
-    }
-
-    pub(crate) fn set_hide_on_pause(&mut self, value: bool) {
-        self.hide_on_pause = value;
-    }
-
     pub(crate) fn user_hidden(&mut self) {
         self.allow_show = false;
     }
@@ -180,7 +160,6 @@ impl PlaybackCoordinator {
 
         if observation.phase == Playing && observation.intentional {
             self.final_session = false;
-            self.allow_show = true;
         }
         // A confirmed final departure survives stale renderer updates and manual Show.
         if self.final_session {
@@ -190,11 +169,12 @@ impl PlaybackCoordinator {
         self.pending_stop = None;
         match observation.phase {
             Playing => {
-                let wake = !self.inhibited || observation.intentional;
+                let on_play = !self.inhibited || observation.intentional;
                 PlaybackEffects {
                     playing: self.set_inhibited(true),
-                    window: (wake && self.allow_show).then_some(PlaybackWindowAction::Show),
-                    wake,
+                    window: (on_play && self.allow_show && !observation.intentional)
+                        .then_some(PlaybackWindowAction::Show),
+                    on_play,
                 }
             }
             Paused if !observation.intentional => {
@@ -222,7 +202,7 @@ impl PlaybackCoordinator {
         PlaybackEffects {
             playing: self.set_inhibited(false),
             window: (!std::mem::replace(&mut self.final_session, true))
-                .then_some(PlaybackWindowAction::Minimize),
+                .then_some(PlaybackWindowAction::Hide),
             ..PlaybackEffects::default()
         }
     }
@@ -238,7 +218,7 @@ impl PlaybackCoordinator {
     fn finish_pause(&mut self) -> PlaybackEffects {
         PlaybackEffects {
             playing: self.set_inhibited(false),
-            window: self.hide_on_pause.then_some(PlaybackWindowAction::Hide),
+            window: Some(PlaybackWindowAction::Hide),
             ..PlaybackEffects::default()
         }
     }
@@ -253,7 +233,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use PlaybackPhase::{Buffering, Ended, Idle, Paused, Playing};
-    use PlaybackWindowAction::{Hide, Minimize, Show};
+    use PlaybackWindowAction::{Hide, Show};
 
     fn report(phase: PlaybackPhase, intentional: bool) -> PlaybackObservation {
         PlaybackObservation {
@@ -292,17 +272,21 @@ mod tests {
             .unwrap(),
             json!({"type":"system-volume", "volume":74.0, "muted":false}),
         );
-        for (register_only, expected) in [
-            (false, json!({"type":"pair", "parameters":"theme=m"})),
+        for (confirm_only, expected) in [
+            (
+                false,
+                json!({"type":"pair", "id":"launch", "parameters":"theme=m"}),
+            ),
             (
                 true,
-                json!({"type":"pair", "parameters":"theme=m", "registerOnly":true}),
+                json!({"type":"pair", "id":"launch", "parameters":"theme=m", "confirmOnly":true}),
             ),
         ] {
             assert_eq!(
                 serde_json::to_value(PageCommand::Pair {
+                    id: "launch".into(),
                     parameters: "theme=m".into(),
-                    register_only,
+                    confirm_only,
                 })
                 .unwrap(),
                 expected,
@@ -315,23 +299,24 @@ mod tests {
     }
 
     #[test]
-    fn startup_playback_wakes_without_showing_until_an_explicit_action() {
+    fn startup_playback_runs_hook_without_showing_until_an_explicit_action() {
         let now = Instant::now();
-        let mut player = PlaybackCoordinator::new(true);
+        let mut player = PlaybackCoordinator::default();
         assert_eq!(
             player.observe(report(Playing, false), now),
             PlaybackEffects {
                 playing: Some(true),
-                wake: true,
+                on_play: true,
                 window: None
             },
         );
+        assert_eq!(player.play_requested().window, Some(Show));
         assert_eq!(
             player.observe(report(Playing, true), now),
             PlaybackEffects {
                 playing: None,
-                wake: true,
-                window: Some(Show)
+                on_play: true,
+                window: None
             },
         );
         player.user_hidden();
@@ -355,7 +340,7 @@ mod tests {
     fn passive_pause_cancels_on_continuation_and_only_the_current_timer_can_finish_it() {
         let now = Instant::now();
         let later = |ms| now + Duration::from_millis(ms);
-        let mut player = PlaybackCoordinator::new(true);
+        let mut player = PlaybackCoordinator::default();
         assert_eq!(
             player.observe(report(Playing, true), now).playing,
             Some(true)
@@ -380,16 +365,16 @@ mod tests {
             PlaybackEffects {
                 playing: Some(false),
                 window: Some(Hide),
-                wake: false
+                on_play: false
             },
         );
         assert_eq!(player.tick(later(401)), PlaybackEffects::default());
     }
 
     #[test]
-    fn accepted_play_presents_early_and_only_confirmed_playback_wakes_or_inhibits() {
+    fn accepted_play_presents_early_and_only_confirmed_playback_runs_hook_or_inhibits() {
         let now = Instant::now();
-        let mut player = PlaybackCoordinator::new(true);
+        let mut player = PlaybackCoordinator::default();
         assert_eq!(
             player.observe(report(Paused, false), now),
             PlaybackEffects::default()
@@ -406,7 +391,7 @@ mod tests {
             PlaybackEffects::default()
         );
 
-        assert_eq!(player.final_disconnect().window, Some(Minimize));
+        assert_eq!(player.final_disconnect().window, Some(Hide));
         assert_eq!(player.play_requested(), presentation);
         assert_eq!(
             player.observe(report(Idle, false), now),
@@ -418,13 +403,13 @@ mod tests {
         );
         let started = player.observe(report(Playing, true), now);
         assert_eq!(started.playing, Some(true));
-        assert!(started.wake);
+        assert!(started.on_play);
     }
 
     #[test]
-    fn queue_end_requires_evidence_and_respects_hide_configuration() {
+    fn confirmed_queue_end_hides_the_window() {
         let now = Instant::now();
-        let mut player = PlaybackCoordinator::new(true);
+        let mut player = PlaybackCoordinator::default();
         assert_eq!(
             player.observe(report(Playing, true), now).playing,
             Some(true)
@@ -441,7 +426,6 @@ mod tests {
             assert_eq!(player.observe(observation, now), PlaybackEffects::default());
             assert_eq!(player.deadline(), None);
         }
-        player.set_hide_on_pause(false);
         let observation = PlaybackObservation {
             has_next: Some(false),
             ..report(Ended, false)
@@ -450,16 +434,16 @@ mod tests {
             player.observe(observation, now),
             PlaybackEffects {
                 playing: Some(false),
-                window: None,
-                wake: false
+                window: Some(Hide),
+                on_play: false
             },
         );
     }
 
     #[test]
-    fn last_disconnect_minimizes_once_and_only_deliberate_play_restarts() {
+    fn last_disconnect_hides_once() {
         let now = Instant::now();
-        let mut player = PlaybackCoordinator::new(true);
+        let mut player = PlaybackCoordinator::default();
         assert_eq!(
             player.observe(report(Playing, true), now).playing,
             Some(true)
@@ -472,8 +456,8 @@ mod tests {
             player.final_disconnect(),
             PlaybackEffects {
                 playing: Some(false),
-                window: Some(Minimize),
-                wake: false
+                window: Some(Hide),
+                on_play: false
             },
         );
         assert_eq!(player.deadline(), None);
@@ -485,10 +469,11 @@ mod tests {
             );
         }
         assert_eq!(player.final_disconnect(), PlaybackEffects::default());
-        assert_eq!(
-            player.observe(report(Playing, true), now).window,
-            Some(Show)
-        );
+        assert_eq!(player.play_requested().window, Some(Show));
+        let restarted = player.observe(report(Playing, true), now);
+        assert!(restarted.on_play);
+        assert_eq!(restarted.playing, Some(true));
+        assert_eq!(restarted.window, None);
         assert_eq!(player.stop().playing, Some(false));
         assert_eq!(player.stop(), PlaybackEffects::default());
     }

@@ -1,4 +1,4 @@
-"""Exercise the packaged receiver's native windows, CLI and trusted Settings."""
+"""Exercise hidden receiver startup, DIAL and native Settings."""
 
 import json
 import os
@@ -9,11 +9,13 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from urllib.error import URLError
+from urllib.request import urlopen
+from xml.etree import ElementTree
 
 import pyatspi
 
 
-PLAYER = "YouTubeTV"
 SETTINGS = "YouTubeTV Settings"
 
 
@@ -27,22 +29,21 @@ def await_value(predicate, description, timeout=15):
     raise AssertionError(f"Timed out waiting for {description}")
 
 
-def windows():
-    # The Xvfb session contains only this application. Include any titled
-    # dialog so that an unexpected error window can never count as hidden.
-    tree = subprocess.check_output(["xwininfo", "-root", "-tree"], text=True)
-    titles = []
-    for line in tree.splitlines():
-        match = re.match(r'^\s+(0x[0-9a-fA-F]+) "([^"]+)"', line)
-        if match:
-            state = subprocess.check_output(["xwininfo", "-id", match[1]], text=True)
-            if "Map State: IsViewable" in state:
-                titles.append(match[2])
-    return sorted(titles)
+def toplevels(env):
+    tree = subprocess.check_output(["swaymsg", "-t", "get_tree"], env=env)
+    pending = [json.loads(tree)]
+    windows = []
+    while pending:
+        node = pending.pop()
+        pending.extend(node["nodes"])
+        pending.extend(node["floating_nodes"])
+        if node.get("app_id") or node.get("window"):
+            assert node["shell"] == "xdg_shell", node
+            windows.append(node["name"])
+    return sorted(windows)
 
 
-def hidden():
-    # Sample the native window tree through asynchronous initialization.
+def hidden(windows):
     deadline = time.monotonic() + 0.6
     while time.monotonic() < deadline:
         assert windows() == [], "receiver unexpectedly mapped a window"
@@ -63,30 +64,18 @@ def find(role, name):
     return None
 
 
-def rendered_notification(text):
+def check_preferences(expected):
+    labels = {"Start hidden in the tray when I log in", "Show on playback"}
     desktop = pyatspi.Registry.getDesktop(0)
-    return any(
-        node.getRole() == pyatspi.ROLE_NOTIFICATION
-        and node.queryText().getText(0, -1) == text
-        for node in accessible_nodes(desktop)
-    )
-
-def focus(node):
-    subprocess.run(["xdotool", "search", "--onlyvisible", "--name", f"^{SETTINGS}$",
-                    "windowfocus"], check=True)
-    assert node.queryComponent().grabFocus(), f"Could not focus {node.name!r}"
-
-
-def click(node):
-    focus(node)
-    subprocess.run(["xdotool", "key", "--clearmodifiers", "space"], check=True)
-
-
-def set_text(node, text):
-    focus(node)
-    subprocess.run(["xdotool", "key", "--clearmodifiers", "ctrl+a"], check=True)
-    subprocess.run(["xdotool", "type", "--clearmodifiers", "--", text], check=True)
-    await_value(lambda: node.queryText().getText(0, -1) == text, f"edited {node.name!r}")
+    checkboxes = [node for node in accessible_nodes(desktop)
+                  if node.getRole() == pyatspi.ROLE_CHECK_BOX]
+    assert {node.name for node in checkboxes} == labels | {"Mute system output"}
+    for node in checkboxes:
+        if node.name in labels:
+            assert node.getState().contains(pyatspi.STATE_CHECKED) == expected
+    assert find(pyatspi.ROLE_PUSH_BUTTON, "Save settings") is not None
+    assert find(pyatspi.ROLE_PUSH_BUTTON, "TV On") is None
+    assert find(pyatspi.ROLE_PUSH_BUTTON, "TV Off") is None
 
 
 def cli(binary, env, *args, expected=0, stderr=None):
@@ -120,9 +109,36 @@ def exercise(binary, directory):
         # AT-SPI is a separate process, but GTK-launched accessibility helpers
         # and the client need the same session and paths.
         os.environ[key] = str(path)
-    env.update(GDK_BACKEND="x11", NO_AT_BRIDGE="0", GTK_MODULES="atk-bridge")
+    for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "SWAYSOCK"):
+        env.pop(key, None)
+    env.update(WLR_BACKENDS="headless", WLR_RENDERER="pixman", WLR_LIBINPUT_NO_DEVICES="1",
+               XDG_SESSION_TYPE="wayland")
+    runtime = Path(env["XDG_RUNTIME_DIR"])
+    compositor_log = directory / "sway.log"
+    with compositor_log.open("wb") as log:
+        compositor = subprocess.Popen(["sway", "-c", "/dev/null"], env=env,
+                                      stdout=log, stderr=log)
+        try:
+            display = await_value(
+                lambda: next((path for path in runtime.glob("wayland-*") if path.is_socket()), None),
+                "Wayland compositor socket",
+            )
+            ipc = await_value(lambda: next(iter(runtime.glob("sway-ipc.*.sock")), None),
+                              "sway IPC socket")
+            env.update(WAYLAND_DISPLAY=display.name, SWAYSOCK=str(ipc), GDK_BACKEND="x11",
+                       NO_AT_BRIDGE="0", GTK_MODULES="atk-bridge")
+            exercise_receiver(binary, directory, env, lambda: toplevels(env))
+        except Exception:
+            print(compositor_log.read_text()[-4000:], file=sys.stderr)
+            raise
+        finally:
+            compositor.terminate()
+            compositor.wait(timeout=5)
+
+
+def exercise_receiver(binary, directory, env, windows):
     no_display = {key: value for key, value in env.items()
-                  if key not in {"DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"}}
+                  if key not in {"WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "SWAYSOCK"}}
 
     config = directory / "config/YouTubeTV/settings.json"
     config.parent.mkdir()
@@ -133,96 +149,86 @@ def exercise(binary, directory):
     assert windows() == []
     config.unlink()
 
-    cli(binary, no_display, "--control", "invalid", expected=2, stderr="Unknown control action")
-    cli(binary, no_display, "--control", "status", expected=1, stderr="Receiver control is unavailable")
-    assert not config.exists(), "headless control created configuration"
+    assert cli(binary, no_display, "--version").startswith("YouTubeTV ")
+    assert "--control" not in cli(binary, no_display, "--help")
+    cli(binary, no_display, "--control", "status", expected=1, stderr="Unknown launch argument")
+    assert not config.exists(), "launch argument check created configuration"
     assert windows() == []
 
-    def control(action):
-        return json.loads(cli(binary, no_display, "--control", action))
+    log_path = directory / "receiver.log"
+    control_socket = Path(env["XDG_RUNTIME_DIR"]) / "youtube-tv.sock"
 
-    def hidden_status():
+    def hidden_discovery():
         assert windows() == [], "receiver mapped a window during cold startup"
-        reply = subprocess.run(
-            [binary, "--control", "status"], env=no_display,
-            text=True, capture_output=True, timeout=3,
-        )
-        return reply.returncode == 0 and json.loads(reply.stdout).get("ok") is True
+        port = re.search(r"Phone discovery listening on port (\d+)", log_path.read_text())
+        if not port:
+            return None
+        try:
+            with urlopen(f"http://127.0.0.1:{port.group(1)}/description.xml", timeout=1) as response:
+                return ElementTree.fromstring(response.read()).findtext(".//{*}UDN")
+        except URLError:
+            return None
 
-    with (directory / "receiver.log").open("w+") as log:
+    with log_path.open("w+") as log:
         process = subprocess.Popen([binary], env=env, stdout=log, stderr=log)
         try:
-            await_value(hidden_status, "receiver control socket")
+            receiver_id = await_value(hidden_discovery, "hidden receiver discovery")
             initial = json.loads(config.read_bytes())
-            assert initial["tv"]["enabled"] is False
-            hidden()
+            assert set(initial) == {"version", "receiver", "autostart", "window"}
+            assert set(initial["receiver"]) == {"uuid"}
+            assert initial["autostart"] is True
+            assert initial["window"] == {"showOnPlay": True}
+            launcher = directory / "config/autostart/youtube-tv.desktop"
+            assert "Exec=youtube-tv --background" in launcher.read_text()
+            hidden(windows)
 
-            control_socket = Path(env["XDG_RUNTIME_DIR"]) / "youtube-tv.sock"
-            identity = control_socket.stat().st_ino
+            assert receiver_id == f'uuid:{initial["receiver"]["uuid"]}'
+            assert not control_socket.exists()
             cli(binary, env)
-            hidden()
+            hidden(windows)
             assert process.poll() is None
-            assert control_socket.stat().st_ino == identity
-
-            assert control("show")["ok"]
-            await_value(lambda: windows() == [PLAYER], "visible receiver window")
-            assert control("hide")["ok"]
-            await_value(lambda: windows() == [], "hidden receiver window")
+            assert hidden_discovery() == receiver_id
 
             cli(binary, env, "--settings")
             await_value(lambda: windows() == [SETTINGS], "Settings without a player window")
-            name = await_value(
-                lambda: find(pyatspi.ROLE_ENTRY, "Receiver name"), "accessible Settings form",
+            await_value(
+                lambda: find(pyatspi.ROLE_CHECK_BOX, "Show on playback"),
+                "accessible Settings form",
             )
             await_value(
-                lambda: name.queryText().getText(0, -1) == initial["receiver"]["name"],
-                "settings read-back",
+                lambda: find(pyatspi.ROLE_CHECK_BOX, "Show on playback")
+                .getState().contains(pyatspi.STATE_CHECKED),
+                "loaded preferences",
             )
-            save = await_value(
-                lambda: find(pyatspi.ROLE_PUSH_BUTTON, "Save settings"), "Settings save button",
-            )
-            autostart = await_value(
-                lambda: find(pyatspi.ROLE_CHECK_BOX, "Start hidden in the tray when I log in"),
-                "autostart setting",
-            )
+            check_preferences(expected=True)
 
-            # The HTML accepts 22, so this exercises validation by the trusted
-            # IPC handler and verifies that rejected values cannot replace disk state.
-            port = await_value(
-                lambda: find(pyatspi.ROLE_ENTRY, "Discovery HTTP port"),
-                "discovery port field",
-            )
-            set_text(port, "22")
-            click(save)
-            await_value(
-                lambda: rendered_notification("Discovery HTTP port must be 0 or at least 1024"),
-                "native rejection of a privileged port",
-            )
-            assert json.loads(config.read_bytes())["receiver"]["port"] == initial["receiver"]["port"]
+            process.terminate()
+            process.wait(timeout=8)
+            await_value(lambda: windows() == [], "all windows closed")
+            log.seek(0)
+            log.truncate()
 
-            set_text(port, str(initial["receiver"]["port"]))
-            set_text(name, "Native integration receiver")
-            click(autostart)
-            click(save)
-
-            def saved():
-                config_after = json.loads(config.read_bytes())
-                return (config_after["receiver"]["name"] == "Native integration receiver"
-                        and config_after["autostart"] is True and config_after)
-
-            updated = await_value(saved, "saved native Settings")
-            assert updated["receiver"]["uuid"] == initial["receiver"]["uuid"]
-            assert updated["tv"] == initial["tv"]
-            launcher = directory / "config/autostart/youtube-tv.desktop"
-            assert "Exec=youtube-tv --background" in launcher.read_text()
-            assert windows() == [SETTINGS]
-
-            assert control("quit")["ok"]
-            assert process.wait(timeout=8) == 0
+            initial["autostart"] = False
+            initial["window"]["showOnPlay"] = False
+            config.write_text(json.dumps(initial))
+            process = subprocess.Popen([binary, "--background"], env=env, stdout=log, stderr=log)
+            assert await_value(hidden_discovery, "receiver discovery after background launch") == receiver_id
             assert not control_socket.exists()
-            assert windows() == []
-            cli(binary, no_display, "--control", "status", expected=1,
-                stderr="Receiver control is unavailable")
+            hidden(windows)
+            assert not launcher.exists()
+            cli(binary, env, "--settings")
+            await_value(lambda: windows() == [SETTINGS], "Settings after background launch")
+            await_value(
+                lambda: (field := find(pyatspi.ROLE_CHECK_BOX, "Show on playback"))
+                and field.getState().contains(pyatspi.STATE_ENABLED),
+                "loaded saved preferences",
+            )
+            check_preferences(expected=False)
+            assert process.poll() is None
+            process.terminate()
+            process.wait(timeout=8)
+            assert json.loads(config.read_bytes()) == initial
+            await_value(lambda: windows() == [], "all windows closed")
         except Exception:
             log.seek(0)
             print(log.read()[-6000:], file=sys.stderr)
@@ -236,4 +242,4 @@ def exercise(binary, directory):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="youtube-tv-native-desktop-") as temp:
         exercise(str(Path(sys.argv[1]).resolve()), Path(temp))
-    print("Native desktop and headless control integration passed")
+    print("Native desktop, Settings and discovery integration passed")

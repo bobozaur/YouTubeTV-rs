@@ -1,37 +1,61 @@
 use super::*;
-use tokio::io::AsyncWriteExt;
+use tokio::{io::AsyncWriteExt, sync::mpsc};
 
-const UUID: &str = "a9511be9-7446-45f1-acd3-cf03b7af2931";
-const FIRST: &str = "pairingCode=one&theme=m";
-const CANONICAL: &str = "https://www.youtube.com/tv?theme=m";
-const RECEIPT: &str = "https://www.youtube.com/tv?pairingCode=one&theme=m";
+const UUID: &str = "5a9c8b32-0ca3-4f75-bb1e-e7b4bd14c516";
+const MUSIC: &str = "pairingCode=one&theme=m&dialLaunch=watch&topic=music";
+const MUSIC_URL: &str = "https://www.youtube.com/tv?topic=music&theme=m&dialLaunch=watch#/";
 
 async fn receiver(
     page: DialPage,
-    dispatch: impl Fn(String, bool) -> Result<(), String> + Send + Sync + 'static,
+    dispatch: impl Fn(&LaunchDelivery) -> Result<(), String> + Send + Sync + 'static,
 ) -> DialServer {
-    DialServer::start(
-        UUID,
-        "<TV> & friends",
-        0,
-        "missing-dial-test-interface",
-        page,
-        dispatch,
-    )
-    .await
-    .unwrap()
+    DialServer::listen(UUID, "<TV> & friends", page, dispatch, false)
+        .await
+        .unwrap()
 }
 
 fn client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(3))
-        .build()
-        .unwrap()
+    reqwest::Client::builder().no_proxy().build().unwrap()
 }
 
 fn application(server: &DialServer) -> String {
     format!("http://127.0.0.1:{}{APPLICATION}", server.port())
+}
+
+fn ready_page() -> DialPage {
+    let page = DialPage::default();
+    page.commit(Some(1), "https://www.youtube.com/tv");
+    page.page_ready(1);
+    page
+}
+
+async fn recording_receiver(
+    page: DialPage,
+) -> (DialServer, mpsc::UnboundedReceiver<LaunchDelivery>) {
+    let (send, receive) = mpsc::unbounded_channel();
+    let server = receiver(page, move |delivery| {
+        send.send(LaunchDelivery {
+            document: delivery.document,
+            id: delivery.id.clone(),
+            parameters: delivery.parameters.clone(),
+            confirm_only: delivery.confirm_only,
+        })
+        .map_err(|error| error.to_string())
+    })
+    .await;
+    (server, receive)
+}
+
+fn post(app: &str, body: &'static str) -> JoinHandle<StatusCode> {
+    let app = app.to_owned();
+    tokio::spawn(async move { client().post(app).body(body).send().await.unwrap().status() })
+}
+
+async fn delivered(calls: &mut mpsc::UnboundedReceiver<LaunchDelivery>) -> LaunchDelivery {
+    time::timeout(Duration::from_secs(2), calls.recv())
+        .await
+        .unwrap()
+        .unwrap()
 }
 
 #[tokio::test]
@@ -39,9 +63,13 @@ async fn phone_reads_identity_and_live_state_and_launches_with_the_bound_port() 
     let calls = Arc::new(Mutex::new(Vec::new()));
     let record = Arc::clone(&calls);
     let page = DialPage::default();
-    let server = receiver(page.clone(), move |form, _| {
-        record.lock().unwrap().push(form);
-        Ok(())
+    let server = receiver(page.clone(), {
+        let page = page.clone();
+        move |delivery| {
+            record.lock().unwrap().push(delivery.parameters.clone());
+            page.pair_result(delivery.document, &delivery.id, true);
+            Ok(())
+        }
     })
     .await;
     let base = format!("http://127.0.0.1:{}", server.port());
@@ -76,7 +104,8 @@ async fn phone_reads_identity_and_live_state_and_launches_with_the_bound_port() 
         .unwrap()
         .contains("<state>stopped</state>"));
     assert_eq!(client.post(&app).send().await.unwrap().status(), 503);
-    page.page_ready(true);
+    page.commit(Some(1), "https://www.youtube.com/tv");
+    page.page_ready(1);
     assert!(client
         .get(&app)
         .send()
@@ -115,7 +144,7 @@ async fn phone_reads_identity_and_live_state_and_launches_with_the_bound_port() 
     );
     assert_eq!(
         calls.lock().unwrap().as_slice(),
-        &["extra=%2F&pairingCode=hello+world&extra=x"]
+        &["pairingCode=hello+world"]
     );
     server.stop().await;
     assert!(client.get(&app).send().await.is_err());
@@ -124,8 +153,9 @@ async fn phone_reads_identity_and_live_state_and_launches_with_the_bound_port() 
 #[tokio::test]
 async fn discovery_and_launch_accept_native_and_youtube_origins() {
     let page = DialPage::default();
-    page.page_ready(true);
-    let server = receiver(page, |_, _| Ok(())).await;
+    page.commit(Some(1), "https://www.youtube.com/tv");
+    page.page_ready(1);
+    let server = receiver(page, |_| Ok(())).await;
     let app = application(&server);
     let client = client();
     for origin in [
@@ -174,177 +204,6 @@ async fn discovery_and_launch_accept_native_and_youtube_origins() {
     server.stop().await;
 }
 
-async fn navigating() -> DialPage {
-    let page = DialPage::default();
-    page.page_ready(true);
-    assert!(page.prepare_launch(FIRST).await.is_ok());
-    page.navigate(CANONICAL);
-    assert!(page.is_running());
-    page
-}
-
-async fn wait_for_waiter(page: &DialPage, cancelled: bool) {
-    time::timeout(Duration::from_secs(3), async {
-        while !page
-            .0
-            .lock()
-            .unwrap()
-            .handoff
-            .as_ref()
-            .is_some_and(|h| (h.stage.receiver_count() == 0) == cancelled)
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("handoff waiter did not reach expected state");
-}
-
-#[tokio::test]
-async fn pending_and_pipelined_launches_are_cancelled_on_disconnect_or_shutdown() {
-    for stopping in [false, true] {
-        let page = navigating().await;
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let record = calls.clone();
-        let server = receiver(page.clone(), move |form, _| {
-            record.lock().unwrap().push(form);
-            Ok(())
-        })
-        .await;
-        let mut connection = TcpStream::connect((Ipv4Addr::LOCALHOST, server.port()))
-            .await
-            .unwrap();
-        let mut pipeline = String::new();
-        for code in ["deferred", "queued"] {
-            let body = format!("pairingCode={code}");
-            pipeline.push_str(&format!("POST {APPLICATION} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
-        }
-        connection.write_all(pipeline.as_bytes()).await.unwrap();
-        wait_for_waiter(&page, false).await;
-        if stopping {
-            let stopped = server.stop();
-            page.page_ready(true);
-            stopped.await;
-            assert!(calls.lock().unwrap().is_empty());
-        } else {
-            drop(connection);
-            wait_for_waiter(&page, true).await;
-            page.page_ready(true);
-            page.pair_in_place(RECEIPT);
-            assert_eq!(
-                client()
-                    .post(application(&server))
-                    .body("pairingCode=healthy")
-                    .send()
-                    .await
-                    .unwrap()
-                    .status(),
-                201
-            );
-            assert_eq!(calls.lock().unwrap().as_slice(), &["pairingCode=healthy"]);
-            server.stop().await;
-        }
-    }
-}
-
-#[tokio::test]
-async fn launches_wait_for_the_original_handoff_and_recover_after_dispatch_failure() {
-    let page = navigating().await;
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let record = calls.clone();
-    let server = receiver(page.clone(), move |form, _| {
-        let fail = form == "pairingCode=first";
-        record.lock().unwrap().push(form);
-        if fail {
-            Err("page not available".into())
-        } else {
-            Ok(())
-        }
-    })
-    .await;
-    let client = client();
-    let app = application(&server);
-    let first = tokio::spawn(client.post(&app).body("pairingCode=first").send());
-    wait_for_waiter(&page, false).await;
-    let next = tokio::spawn(client.post(&app).body("pairingCode=second").send());
-    page.redirect(CANONICAL);
-    page.cancel_navigation("https://www.youtube.com/tv?pairingCode=one&theme=m");
-    page.page_ready(true);
-    page.pair_in_place(RECEIPT);
-    assert_eq!(first.await.unwrap().unwrap().status(), 503);
-    assert_eq!(next.await.unwrap().unwrap().status(), 201);
-    assert_eq!(
-        calls.lock().unwrap().as_slice(),
-        &["pairingCode=first", "pairingCode=second"]
-    );
-    server.stop().await;
-}
-
-#[tokio::test]
-async fn failed_redirect_cannot_release_a_queued_controller_into_a_later_page() {
-    let page = navigating().await;
-    let waiting = tokio::spawn({
-        let page = page.clone();
-        async move { page.prepare_launch("pairingCode=later").await }
-    });
-    wait_for_waiter(&page, false).await;
-    page.redirect("https://www.youtube.com/tv?theme=cl");
-    page.page_ready(true);
-    assert!(waiting.await.unwrap().is_err());
-}
-
-#[test]
-fn theme_navigation_accepts_only_the_validated_pairing_code_and_preserves_launch_options() {
-    let value = "reversePairingCode=old&pairingCode=a+%26b%3D%23&pairingCode=other&theme=cl&topic=song&dialLaunch=watch&ignored=x";
-    let launch = ThemeLaunch::from_parameters(value).unwrap();
-    assert_eq!(
-        launch.url,
-        "https://www.youtube.com/tv?pairingCode=a+%26b%3D%23&theme=cl&dialLaunch=watch&topic=song"
-    );
-    let base = "https://www.youtube.com/tv?theme=cl&dialLaunch=watch&topic=song";
-    assert_eq!(launch.canonical, base);
-    assert!(
-        ThemeLaunch::from_parameters("pairingCode=&reversePairingCode=x&theme=m")
-            .unwrap()
-            .url
-            .contains("reversePairingCode=x")
-    );
-    for params in ["pairingCode=x", "theme=cl", "pairingCode=x&theme=OTHER"] {
-        assert!(ThemeLaunch::from_parameters(params).is_none());
-    }
-}
-
-#[tokio::test]
-async fn expired_or_unexpected_navigation_does_not_keep_dial_running() {
-    let page = navigating().await;
-    page.0
-        .lock()
-        .unwrap()
-        .handoff
-        .as_ref()
-        .unwrap()
-        .stage
-        .send_replace(LaunchStage::Navigating(Instant::now()));
-    assert!(!page.is_running());
-    assert!(page.prepare_launch("").await.is_err());
-    page.page_ready(true);
-    assert!(page.prepare_launch(FIRST).await.is_ok());
-    page.0
-        .lock()
-        .unwrap()
-        .handoff
-        .as_ref()
-        .unwrap()
-        .stage
-        .send_replace(LaunchStage::ExpectingNavigation(Instant::now()));
-    page.navigate(CANONICAL);
-    assert!(!page.is_running());
-    page.page_ready(true);
-    assert!(page.prepare_launch(FIRST).await.is_ok());
-    page.navigate("https://www.youtube.com/tv?pairingCode=other&theme=m");
-    assert!(!page.is_running());
-}
-
 #[test]
 fn multicast_search_matches_the_advertised_service_and_wildcard() {
     for st in [SERVICE, "ssdp:all"] {
@@ -362,281 +221,132 @@ fn multicast_search_matches_the_advertised_service_and_wildcard() {
 }
 
 #[tokio::test]
-async fn immediate_second_post_waits_for_the_adapter_decision_and_matching_navigation() {
-    let first_url = RECEIPT;
-    for navigates in [true, false] {
-        let page = DialPage::default();
-        page.page_ready(true);
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let record = calls.clone();
-        let server = receiver(page.clone(), move |form, register_only| {
-            record.lock().unwrap().push((form, register_only));
-            Ok(())
-        })
-        .await;
-        let client = client();
-        let app = application(&server);
-        let mut first = tokio::spawn(client.post(&app).body(FIRST).send());
-        wait_for_waiter(&page, false).await;
-        let second = tokio::spawn(client.post(&app).body("pairingCode=second").send());
-        page.pair_in_place("https://www.youtube.com/tv?pairingCode=other&theme=m");
-        page.page_ready(true);
-        assert!(time::timeout(Duration::from_millis(20), &mut first)
-            .await
-            .is_err());
-        assert_eq!(calls.lock().unwrap().as_slice(), &[(FIRST.into(), false)]);
-        if navigates {
-            page.navigate(CANONICAL);
-            assert!(page.is_running());
-            page.pair_in_place(first_url);
-            page.redirect(CANONICAL);
-            assert!(time::timeout(Duration::from_millis(20), &mut first)
-                .await
-                .is_err());
-            assert_eq!(calls.lock().unwrap().as_slice(), &[(FIRST.into(), false)]);
-            page.page_ready(true);
-            page.page_ready(true);
-            time::timeout(Duration::from_secs(2), async {
-                while calls.lock().unwrap().len() < 2 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-            assert!(time::timeout(Duration::from_millis(20), &mut first)
-                .await
-                .is_err());
-            assert_eq!(
-                calls.lock().unwrap().as_slice(),
-                &[(FIRST.into(), false), (FIRST.into(), true)]
-            );
-            page.pair_in_place(first_url);
-        } else {
-            page.pair_in_place(first_url);
-        }
-        let response = first.await.unwrap().unwrap();
-        assert_eq!(response.status(), 201);
-        assert_eq!(response.headers()["location"], format!("{app}/run"));
-        assert_eq!(second.await.unwrap().unwrap().status(), 201);
-        let mut expected = vec![(FIRST.to_owned(), false)];
-        if navigates {
-            expected.push((FIRST.to_owned(), true));
-        }
-        expected.push(("pairingCode=second".to_owned(), false));
-        assert_eq!(*calls.lock().unwrap(), expected);
-        server.stop().await;
-    }
-}
-
-#[tokio::test]
-async fn missing_ack_has_a_bounded_wait_while_the_same_page_is_ready() {
-    let page = DialPage::default();
-    page.page_ready(true);
-    assert!(page.prepare_launch(FIRST).await.is_ok());
-    page.0
-        .lock()
-        .unwrap()
-        .handoff
-        .as_ref()
-        .unwrap()
-        .stage
-        .send_replace(LaunchStage::ExpectingNavigation(Instant::now()));
-    assert!(page.prepare_launch("pairingCode=second").await.is_ok());
-}
-
-#[tokio::test]
-async fn first_themed_post_fails_unless_its_renderer_acknowledges() {
-    for reason in [
-        "decision-timeout",
-        "interrupted",
-        "unsupported-page",
-        "redirect",
-        "navigation-timeout",
-    ] {
-        let page = DialPage::default();
-        page.page_ready(true);
-        let server = receiver(page.clone(), |_, _| Ok(())).await;
-        let app = application(&server);
-        let client = client();
-        let post = tokio::spawn(client.post(&app).body(FIRST).send());
-        wait_for_waiter(&page, false).await;
-        let url = CANONICAL;
-        if reason != "decision-timeout" {
-            page.navigate(url);
-        }
-        match reason {
-            "decision-timeout" => {
-                page.0
-                    .lock()
-                    .unwrap()
-                    .handoff
-                    .as_ref()
-                    .unwrap()
-                    .stage
-                    .send_replace(LaunchStage::ExpectingNavigation(Instant::now()));
-                page.pair_in_place(RECEIPT);
-            }
-            "interrupted" => page.cancel_navigation(url),
-            "unsupported-page" => page.page_ready(false),
-            "redirect" => page.redirect("https://www.youtube.com/tv?theme=cl"),
-            _ => {
-                page.0
-                    .lock()
-                    .unwrap()
-                    .handoff
-                    .as_ref()
-                    .unwrap()
-                    .stage
-                    .send_replace(LaunchStage::Navigating(Instant::now()));
-            }
-        }
-        let response = post.await.unwrap().unwrap();
-        assert_eq!(response.status(), 503, "{reason}");
-        assert!(!response.headers().contains_key("location"));
-        page.page_ready(true);
-        assert_eq!(
-            client
-                .post(&app)
-                .body("pairingCode=next")
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            201,
-            "{reason}"
-        );
-        server.stop().await;
-    }
-}
-
-#[tokio::test]
-async fn only_valid_themed_pairing_requires_a_receipt_and_synchronous_ack_is_kept() {
-    let page = DialPage::default();
-    page.page_ready(true);
-    let adapter = page.clone();
-    let server = receiver(page, move |form, _| {
-        if form == "pairingCode=&reversePairingCode=reverse&theme=cl&topic=" {
-            adapter.pair_in_place(
-                "https://www.youtube.com/tv?reversePairingCode=reverse&theme=cl&topic=",
-            );
-        }
-        Ok(())
-    })
-    .await;
+async fn launch_receipts_require_the_matching_document_and_code_and_dedupe_retries() {
+    let page = ready_page();
+    let (server, mut calls) = recording_receiver(page.clone()).await;
     let app = application(&server);
-    for form in [
-        "",
-        "theme=cl",
-        "pairingCode=&theme=m",
-        "pairingCode=x",
-        "pairingCode=x&theme=",
-        "pairingCode=x&theme=unsupported",
-        "pairingCode=&reversePairingCode=reverse&theme=cl&topic=",
-    ] {
-        assert_eq!(
-            client()
-                .post(&app)
-                .body(form)
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            201,
-            "{form}"
-        );
-    }
+    let first = post(&app, "pairingCode=one");
+    let delivery = delivered(&mut calls).await;
+    page.pair_result(0, &delivery.id, true);
+    page.pair_result(1, "other", true);
+    assert!(!first.is_finished());
+    page.pair_result(1, &delivery.id, true);
+    assert_eq!(first.await.unwrap(), StatusCode::CREATED);
+    assert_eq!(
+        post(&app, "pairingCode=one").await.unwrap(),
+        StatusCode::CREATED
+    );
+    assert!(calls.try_recv().is_err());
+
+    let second = post(&app, "pairingCode=two&theme=cl");
+    let delivery = delivered(&mut calls).await;
+    page.pair_result(1, &delivery.id, false);
+    assert_eq!(second.await.unwrap(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(page.is_running());
+    assert_eq!(
+        post(&app, "pairingCode=three&theme=other").await.unwrap(),
+        StatusCode::BAD_REQUEST
+    );
+    assert!(calls.try_recv().is_err());
     server.stop().await;
 }
 
 #[tokio::test]
-async fn cancelled_first_controller_is_never_registered_on_later_document_ready() {
-    for stopping in [false, true] {
-        let page = DialPage::default();
-        page.page_ready(true);
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let record = calls.clone();
-        let server = receiver(page.clone(), move |form, register_only| {
-            record.lock().unwrap().push((form, register_only));
-            Ok(())
-        })
-        .await;
-        let mut connection = TcpStream::connect((Ipv4Addr::LOCALHOST, server.port()))
-            .await
-            .unwrap();
-        let request = format!(
-            "POST {APPLICATION} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{FIRST}",
-            FIRST.len()
-        );
-        connection.write_all(request.as_bytes()).await.unwrap();
-        wait_for_waiter(&page, false).await;
-        page.navigate(CANONICAL);
-        if stopping {
-            let stopped = server.stop();
-            page.page_ready(true);
-            stopped.await;
-            assert!(page.0.lock().unwrap().handoff.is_none());
-        } else {
-            drop(connection);
-            time::timeout(Duration::from_secs(2), async {
-                while page.0.lock().unwrap().handoff.is_some() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-            page.page_ready(true);
-            page.pair_in_place(RECEIPT);
-            server.stop().await;
-        }
-        assert_eq!(calls.lock().unwrap().as_slice(), &[(FIRST.into(), false)]);
-    }
+async fn concurrent_launches_wait_for_the_selected_theme_and_original_registration() {
+    let page = ready_page();
+    let (server, mut calls) = recording_receiver(page.clone()).await;
+    let app = application(&server);
+    let first = post(&app, MUSIC);
+    let delivery = delivered(&mut calls).await;
+    assert!(!delivery.confirm_only);
+    page.navigate();
+    let second = post(&app, "pairingCode=two&theme=m");
+    assert!(!page.is_running());
+    page.commit(Some(2), MUSIC_URL);
+    page.page_ready(1);
+    assert!(calls.try_recv().is_err());
+    page.page_ready(2);
+    let registration = delivered(&mut calls).await;
+    assert!(registration.confirm_only);
+    assert_eq!(registration.document, 2);
+    assert_eq!(registration.id, delivery.id);
+    assert_eq!(registration.parameters, MUSIC);
+    page.pair_result(1, &delivery.id, true);
+    assert!(calls.try_recv().is_err());
+    page.pair_result(2, &delivery.id, true);
+    assert_eq!(first.await.unwrap(), StatusCode::CREATED);
+    let delivery = delivered(&mut calls).await;
+    assert_eq!(delivery.document, 2);
+    assert!(!delivery.confirm_only);
+    page.pair_result(2, &delivery.id, true);
+    assert_eq!(second.await.unwrap(), StatusCode::CREATED);
+    server.stop().await;
 }
 
 #[tokio::test]
-async fn adapter_refusal_releases_only_the_matching_request_and_keeps_fifo_available() {
-    for after_navigation in [false, true] {
-        let page = DialPage::default();
-        page.page_ready(true);
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let record = calls.clone();
-        let server = receiver(page.clone(), move |form, register_only| {
-            record.lock().unwrap().push((form, register_only));
-            Ok(())
-        })
-        .await;
-        let app = application(&server);
-        let first = tokio::spawn(client().post(&app).body(FIRST).send());
-        wait_for_waiter(&page, false).await;
-        let next = tokio::spawn(client().post(&app).body("pairingCode=second").send());
-        time::timeout(Duration::from_secs(2), async {
-            while !page
-                .0
-                .lock()
-                .unwrap()
-                .handoff
-                .as_ref()
-                .is_some_and(|h| h.stage.receiver_count() >= 2)
-            {
-                tokio::task::yield_now().await;
-            }
-        })
+async fn redirected_theme_launch_does_not_send_a_code_to_a_different_document() {
+    let page = ready_page();
+    let (server, mut calls) = recording_receiver(page.clone()).await;
+    let app = application(&server);
+    let first = post(&app, MUSIC);
+    delivered(&mut calls).await;
+    page.navigate();
+    page.commit(None, "https://accounts.google.com/");
+    assert_eq!(first.await.unwrap(), StatusCode::SERVICE_UNAVAILABLE);
+    page.commit(Some(2), MUSIC_URL);
+    page.page_ready(2);
+    assert!(calls.try_recv().is_err());
+    let resubmitted = post(&app, MUSIC);
+    let delivery = delivered(&mut calls).await;
+    assert!(!delivery.confirm_only);
+    page.pair_result(2, &delivery.id, true);
+    assert_eq!(resubmitted.await.unwrap(), StatusCode::CREATED);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn disconnect_during_navigation_discards_the_pending_receipt() {
+    let page = ready_page();
+    let (server, mut calls) = recording_receiver(page.clone()).await;
+    let app = application(&server);
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, server.port()))
         .await
         .unwrap();
-        page.pair_failed("https://www.youtube.com/tv?pairingCode=other&theme=m");
-        if after_navigation {
-            page.navigate(CANONICAL);
-            page.page_ready(true);
-            time::timeout(Duration::from_secs(2), async {
-                while calls.lock().unwrap().len() < 2 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
+    stream
+        .write_all(
+            format!(
+        "POST {APPLICATION} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{MUSIC}",
+        MUSIC.len()
+    )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    delivered(&mut calls).await;
+    page.navigate();
+    drop(stream);
+    time::timeout(Duration::from_secs(2), async {
+        while page.0.lock().unwrap().handoff.is_some() {
+            time::sleep(Duration::from_millis(10)).await;
         }
-        page.pair_failed(RECEIPT);
-        assert_eq!(first.await.unwrap().unwrap().status(), 503);
-        assert_eq!(next.await.unwrap().unwrap().status(), 201);
-        server.stop().await;
-    }
+    })
+    .await
+    .unwrap();
+    page.commit(Some(2), MUSIC_URL);
+    page.page_ready(2);
+    assert!(calls.try_recv().is_err());
+
+    let second = post(&app, "pairingCode=two&theme=m");
+    let pending = delivered(&mut calls).await;
+    page.pair_result(2, &pending.id, true);
+    assert_eq!(second.await.unwrap(), StatusCode::CREATED);
+
+    // Shutdown also completes a waiting launch without a synthetic receipt.
+    let stopped =
+        tokio::spawn(async move { client().post(app).body("pairingCode=three").send().await });
+    delivered(&mut calls).await;
+    server.stop().await;
+    let response = stopped.await.unwrap();
+    assert!(response.is_err() || response.unwrap().status() == StatusCode::SERVICE_UNAVAILABLE);
+    assert!(page.0.lock().unwrap().handoff.is_none());
 }

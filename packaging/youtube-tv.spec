@@ -6,7 +6,7 @@ License: MIT
 URL: https://github.com/bobozaur/YouTubeTV-rs
 Requires: webkit2gtk4.1, gtk3, libayatana-appindicator-gtk3
 Requires: gstreamer1-plugins-good, gstreamer1-plugin-libav
-Requires: pulseaudio-utils, openssh-clients, systemd
+Requires: pulseaudio-utils, systemd
 Requires(posttrans): alternatives
 Requires(postun): alternatives
 
@@ -31,8 +31,6 @@ fi
 %files
 %dir /opt/YouTubeTV
 /opt/YouTubeTV/youtube-tv
-/opt/YouTubeTV/youtube-tv-control
-/usr/bin/youtube-tv-control
 /usr/share/applications/youtube-tv.desktop
 /usr/share/icons/hicolor/512x512/apps/youtube-tv.png
 %license /usr/share/licenses/youtube-tv

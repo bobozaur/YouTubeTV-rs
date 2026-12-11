@@ -1,6 +1,6 @@
 {
   "name": "youtube-tv",
-  "version": "3.0.0-dev.23",
+  "version": "4.0.0",
   "private": true,
   "description": "A configurable Linux YouTube TV receiver",
   "license": "MIT",

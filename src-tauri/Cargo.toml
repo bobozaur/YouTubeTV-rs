@@ -1,6 +1,6 @@
 [package]
 name = "youtube-tv"
-version = "3.0.0-dev.23"
+version = "4.0.0"
 edition = "2021"
 license = "MIT"
 description = "Linux desktop receiver for YouTube TV"
@@ -17,9 +17,6 @@ http-body-util = "0.1"
 httpdate = "1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-if-addrs = "0.15"
-libc = "0.2"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 socket2 = { version = "0.6", features = ["all"] }
@@ -31,6 +28,9 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 webkit2gtk = { version = "=3.1.0", features = ["v2_40"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false }
 
 [features]
 default = ["custom-protocol"]

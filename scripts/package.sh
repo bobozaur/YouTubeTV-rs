@@ -28,9 +28,6 @@ trap 'rm -rf -- "$tmp"' EXIT
 payload="$tmp/payload"
 install -Dm755 "$binary_dir/youtube-tv" "$payload/opt/YouTubeTV/youtube-tv"
 "$strip" "$payload/opt/YouTubeTV/youtube-tv"
-install -Dm755 scripts/youtube-tv-control "$payload/opt/YouTubeTV/youtube-tv-control"
-mkdir -p "$payload/usr/bin"
-ln -s ../../opt/YouTubeTV/youtube-tv-control "$payload/usr/bin/youtube-tv-control"
 desktop-file-validate packaging/youtube-tv.desktop
 install -Dm644 packaging/youtube-tv.desktop "$payload/usr/share/applications/youtube-tv.desktop"
 install -Dm644 dist/tauri/icon.png "$payload/usr/share/icons/hicolor/512x512/apps/youtube-tv.png"
@@ -55,7 +52,7 @@ Section: video
 Priority: optional
 Maintainer: YouTubeTV contributors <98585737+bobozaur@users.noreply.github.com>
 Homepage: https://github.com/bobozaur/YouTubeTV-rs
-Depends: libwebkit2gtk-4.1-0, libgtk-3-0t64, libayatana-appindicator3-1, gstreamer1.0-plugins-good, gstreamer1.0-libav, pulseaudio-utils, openssh-client, systemd
+Depends: libwebkit2gtk-4.1-0, libgtk-3-0t64, libayatana-appindicator3-1, gstreamer1.0-plugins-good, gstreamer1.0-libav, pulseaudio-utils, systemd
 Description: Linux desktop receiver for YouTube TV
  Watch YouTube TV and control playback from a paired phone.
 CONTROL

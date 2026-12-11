@@ -7,8 +7,9 @@ check_new_launcher() {
   test "$(readlink -f /usr/bin/youtube-tv)" = /opt/YouTubeTV/youtube-tv
   test -x /usr/bin/youtube-tv
   "${runner[@]}" /usr/bin/youtube-tv --version | grep -Fq '(Rust/Tauri)'
-  test -x /opt/YouTubeTV/youtube-tv-control
-  test "$(readlink -f /usr/bin/youtube-tv-control)" = /opt/YouTubeTV/youtube-tv-control
+  for path in /opt/YouTubeTV/youtube-tv-control /usr/bin/youtube-tv-control; do
+    test ! -e "$path" && test ! -L "$path" || return 1
+  done
   grep -Fxq 'Exec=/usr/bin/youtube-tv' /usr/share/applications/youtube-tv.desktop
   test -s /usr/share/icons/hicolor/512x512/apps/youtube-tv.png
 }

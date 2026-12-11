@@ -20,9 +20,8 @@ async function invoke<T>(command: string, args?: Record<string, unknown>): Promi
 
 export const tauriSettings: SettingsApi = {
   load: () => invoke("settings_load"),
-  save: config => invoke("settings_save", { config }),
+  save: preferences => invoke("settings_save", { preferences }),
   command: command => invoke("settings_command", { command }),
   volume: percent => invoke("settings_volume", { percent }),
   mute: muted => invoke("settings_mute", { muted }),
-  selectOutput: sink => invoke("settings_output", { sink }),
 };

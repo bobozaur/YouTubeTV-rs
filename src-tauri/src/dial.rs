@@ -35,17 +35,24 @@ const APPLICATION: &str = "/dial/apps/YouTube";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const BODY_LIMIT: usize = 64 * 1024;
 
-struct ThemeLaunch {
-    url: String,
-    canonical: String,
+const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(8);
+const THEME_TIMEOUT: Duration = Duration::from_secs(20);
+const RECEIPT_LIFETIME: Duration = Duration::from_secs(30);
+const RECEIPT_LIMIT: usize = 32;
+
+struct PairingLaunch {
+    parameters: String,
 }
 
-impl ThemeLaunch {
-    fn from_parameters(parameters: &str) -> Option<Self> {
+impl PairingLaunch {
+    fn parse(parameters: &str) -> Option<Self> {
         let pairs = form_urlencoded::parse(parameters.as_bytes());
         let first = |name| pairs.clone().find(|(key, _)| key == name).map(|(_, v)| v);
-        let theme = first("theme")?;
-        if !matches!(theme.as_ref(), "cl" | "m") {
+        let theme = first("theme");
+        if theme
+            .as_deref()
+            .is_some_and(|theme| !matches!(theme, "cl" | "m"))
+        {
             return None;
         }
         let (key, code) = if let Some(code) = first("pairingCode").filter(|c| !c.is_empty()) {
@@ -56,230 +63,291 @@ impl ThemeLaunch {
                 first("reversePairingCode").filter(|c| !c.is_empty())?,
             )
         };
-        let mut tail = form_urlencoded::Serializer::new(String::new());
-        tail.append_pair("theme", &theme);
+
+        let mut parameters = form_urlencoded::Serializer::new(String::new());
+        parameters.append_pair(key, &code);
+        if let Some(theme) = &theme {
+            parameters.append_pair("theme", theme);
+        }
         for key in ["dialLaunch", "topic"] {
             if let Some(value) = first(key) {
-                tail.append_pair(key, &value);
+                parameters.append_pair(key, &value);
             }
         }
-        let tail = tail.finish();
-        let code_pair = form_urlencoded::Serializer::new(String::new())
-            .append_pair(key, &code)
-            .finish();
-        let base = "https://www.youtube.com/tv?";
-        Some(Self {
-            url: format!("{base}{code_pair}&{tail}"),
-            canonical: format!("{base}{tail}"),
-        })
+        let parameters = parameters.finish();
+        Some(Self { parameters })
+    }
+
+    fn matches_document(&self, url: &str) -> bool {
+        let Ok(url) = url::Url::parse(url) else {
+            return false;
+        };
+        if url.scheme() != "https"
+            || url.host_str() != Some("www.youtube.com")
+            || url.path() != "/tv"
+            || url.port().is_some()
+        {
+            return false;
+        }
+        let mut target: Vec<_> = url.query_pairs().collect();
+        let mut launch: Vec<_> = form_urlencoded::parse(self.parameters.as_bytes()).collect();
+        target.sort_unstable();
+        launch.sort_unstable();
+        if target == launch {
+            return true;
+        }
+
+        // Google redirects one-time launch data out of the URL. The new
+        // document still registers the code. Its separate receipt proves that
+        // side effect even though the committed URL only holds the theme.
+        launch.retain(|(key, _)| !matches!(key.as_ref(), "pairingCode" | "reversePairingCode"));
+        target == launch
     }
 }
 
 #[derive(Clone, Copy)]
 enum LaunchStage {
-    ExpectingNavigation(Instant),
+    Dispatched(Instant),
     Navigating(Instant),
-    Registering(Instant),
-    Ready,
+    Registering { document: u32, deadline: Instant },
+    Registered,
     Rejected,
 }
 
-#[derive(PartialEq)]
-enum HandoffResult {
-    Ready,
-    Available,
-    Failed,
-}
-
-async fn wait_for_handoff(
-    updates: &mut watch::Receiver<LaunchStage>,
-    register: impl FnOnce() -> bool,
-) -> HandoffResult {
-    let mut register = Some(register);
-    loop {
-        let stage = *updates.borrow_and_update();
-        let deadline = match stage {
-            LaunchStage::Ready => return HandoffResult::Ready,
-            LaunchStage::Rejected => return HandoffResult::Available,
-            LaunchStage::Registering(until) => {
-                if Instant::now() >= until || register.take().is_some_and(|send| !send()) {
-                    return HandoffResult::Failed;
-                }
-                until
-            }
-            LaunchStage::ExpectingNavigation(until) | LaunchStage::Navigating(until) => until,
-        };
-        match time::timeout_at(deadline, updates.changed()).await {
-            Ok(Ok(())) => continue,
-            Err(_) if matches!(stage, LaunchStage::ExpectingNavigation(_)) => {
-                return HandoffResult::Available
-            }
-            _ => return HandoffResult::Failed,
-        }
-    }
-}
-
 struct Handoff {
-    launch: ThemeLaunch,
+    id: String,
+    launch: PairingLaunch,
     stage: watch::Sender<LaunchStage>,
 }
 
 #[derive(Default)]
 struct PageState {
+    document: Option<u32>,
     ready: bool,
+    loading: bool,
     handoff: Option<Handoff>,
+    receipts: std::collections::VecDeque<(String, Instant)>,
 }
 
-/// The WebView reports main-frame navigation and adapter readiness to this shared state.
+/// The WebView reports main-frame navigation and document readiness here.
 #[derive(Clone, Default)]
 pub struct DialPage(Arc<Mutex<PageState>>);
 
 impl DialPage {
-    pub fn navigate(&self, url: &str) {
+    pub fn navigate(&self) {
         let mut page = self.0.lock().unwrap();
+        page.loading = true;
         let now = Instant::now();
-        let was_ready = std::mem::take(&mut page.ready);
-        if let Some(handoff) = &page.handoff {
-            let expected = matches!(*handoff.stage.borrow(), LaunchStage::ExpectingNavigation(until) if now < until);
-            if was_ready && expected && handoff.launch.canonical == url {
-                handoff
-                    .stage
-                    .send_replace(LaunchStage::Navigating(now + Duration::from_secs(30)));
-                return;
-            }
-        }
-        page.handoff = None;
-    }
-
-    pub fn redirect(&self, url: &str) {
-        let mut page = self.0.lock().unwrap();
-        if page.handoff.as_ref().is_some_and(|h| {
-            matches!(*h.stage.borrow(), LaunchStage::Navigating(_)) && h.launch.canonical != url
-        }) {
-            page.handoff = None;
-        }
-    }
-
-    pub fn cancel_navigation(&self, url: &str) {
-        let mut page = self.0.lock().unwrap();
-        if page.handoff.as_ref().is_some_and(|h| {
-            h.launch.canonical == url && matches!(*h.stage.borrow(), LaunchStage::Navigating(_))
-        }) {
-            page.handoff = None;
-        }
-    }
-
-    pub fn clear_handoff(&self) {
-        self.0.lock().unwrap().handoff = None;
-    }
-
-    /// The page adapter has handled this themed command without starting a navigation.
-    pub fn pair_in_place(&self, url: &str) {
-        self.pair_result(url, true);
-    }
-
-    pub fn pair_failed(&self, url: &str) {
-        self.pair_result(url, false);
-    }
-
-    fn pair_result(&self, url: &str, registered: bool) {
-        let mut page = self.0.lock().unwrap();
-        if let Some(handoff) = &page.handoff {
-            if handoff.launch.url == url
-                && matches!(*handoff.stage.borrow(), LaunchStage::ExpectingNavigation(until) | LaunchStage::Registering(until) if Instant::now() < until)
-            {
-                handoff.stage.send_replace(if registered {
-                    LaunchStage::Ready
-                } else {
-                    LaunchStage::Rejected
-                });
-                page.handoff = None;
-            }
-        }
-    }
-
-    pub fn page_ready(&self, supported: bool) {
-        let mut page = self.0.lock().unwrap();
-        page.ready = supported;
         if let Some(handoff) = &page.handoff {
             let stage = *handoff.stage.borrow();
             match stage {
-                LaunchStage::Navigating(until) if supported && Instant::now() < until => {
-                    handoff.stage.send_replace(LaunchStage::Registering(
-                        Instant::now() + Duration::from_secs(5),
-                    ));
+                LaunchStage::Dispatched(deadline) if now < deadline => {
+                    handoff
+                        .stage
+                        .send_replace(LaunchStage::Navigating(now + THEME_TIMEOUT));
                     return;
                 }
-                // Compatibility observations can upgrade an already-ready adapter before navigation.
-                LaunchStage::ExpectingNavigation(_) | LaunchStage::Registering(_) if supported => {
-                    return
-                }
+                LaunchStage::Navigating(deadline) if now < deadline => return,
                 _ => {}
             }
         }
         page.handoff = None;
     }
 
-    pub fn is_running(&self) -> bool {
-        let page = self.0.lock().unwrap();
-        page.ready || page.handoff.as_ref().is_some_and(|h| {
-            matches!(*h.stage.borrow(), LaunchStage::Navigating(until) if Instant::now() < until)
-        })
+    pub fn cancel_navigation(&self) {
+        let mut page = self.0.lock().unwrap();
+        if page.loading {
+            page.loading = false;
+            page.handoff = None;
+        }
     }
 
-    /// Reserve this launch under the FIFO dispatch lock. Capture its receipt before the
-    /// command enters WebKit, including when the page answers immediately.
-    async fn prepare_launch(
-        &self,
-        parameters: &str,
-    ) -> Result<Option<watch::Receiver<LaunchStage>>, ()> {
-        let previous = self
-            .0
-            .lock()
-            .unwrap()
-            .handoff
-            .as_ref()
-            .map(|h| h.stage.subscribe());
-        if let Some(mut previous) = previous {
-            // An unanswered decision on the old, still-ready page need not strand later
-            // controllers. Its own POST fails because it received no acknowledgement.
-            if wait_for_handoff(&mut previous, || true).await == HandoffResult::Failed {
-                return Err(());
+    pub fn commit(&self, document: Option<u32>, url: &str) {
+        let mut page = self.0.lock().unwrap();
+        page.document = document;
+        page.ready = false;
+        page.loading = false;
+        page.receipts.clear();
+        // Only a committed main-frame destination can release a retained code.
+        if page.handoff.as_ref().is_some_and(|handoff| {
+            document.is_none()
+                || !handoff.launch.matches_document(url)
+                || !matches!(*handoff.stage.borrow(), LaunchStage::Navigating(_))
+        }) {
+            eprintln!("DIAL launch document changed before registration could be confirmed");
+            page.handoff = None;
+        }
+    }
+
+    pub fn offline(&self) {
+        let mut page = self.0.lock().unwrap();
+        page.document = None;
+        page.ready = false;
+        page.loading = false;
+        page.handoff = None;
+        page.receipts.clear();
+    }
+
+    pub fn document(&self) -> Option<u32> {
+        self.0.lock().unwrap().document
+    }
+
+    pub fn page_ready(&self, document: u32) -> bool {
+        let mut page = self.0.lock().unwrap();
+        if page.document != Some(document) || page.loading {
+            return false;
+        }
+        page.ready = true;
+        let now = Instant::now();
+        if let Some(handoff) = &page.handoff {
+            if matches!(*handoff.stage.borrow(), LaunchStage::Navigating(deadline) if now < deadline)
+            {
+                handoff.stage.send_replace(LaunchStage::Registering {
+                    document,
+                    deadline: now + REGISTRATION_TIMEOUT,
+                });
             }
         }
+        true
+    }
 
+    pub fn pair_result(&self, document: u32, id: &str, registered: bool) -> bool {
         let mut page = self.0.lock().unwrap();
-        if !page.ready {
-            return Err(());
+        if page.document != Some(document) {
+            return false;
         }
-        let Some(launch) = ThemeLaunch::from_parameters(parameters) else {
-            page.handoff = None;
-            return Ok(None);
+        let now = Instant::now();
+        let Some(handoff) = page.handoff.as_ref().filter(|handoff| {
+            handoff.id == id && matches!(*handoff.stage.borrow(),
+                LaunchStage::Dispatched(deadline) | LaunchStage::Registering { deadline, .. } if now < deadline)
+        }) else { return false; };
+        handoff.stage.send_replace(if registered {
+            LaunchStage::Registered
+        } else {
+            LaunchStage::Rejected
+        });
+        if registered {
+            let parameters = handoff.launch.parameters.clone();
+            if page.receipts.len() == RECEIPT_LIMIT {
+                page.receipts.pop_front();
+            }
+            page.receipts
+                .push_back((parameters, now + RECEIPT_LIFETIME));
+        }
+        page.handoff = None;
+        true
+    }
+
+    pub fn is_running(&self) -> bool {
+        let page = self.0.lock().unwrap();
+        page.ready && !page.loading
+    }
+
+    /// The caller serializes launches, including their upstream result. Publish
+    /// the receipt before the command enters WebKit.
+    fn reserve(&self, launch: PairingLaunch) -> Option<Reservation<'_>> {
+        let mut page = self.0.lock().unwrap();
+        let document = page.document.filter(|_| page.ready && !page.loading)?;
+        let now = Instant::now();
+        page.receipts.retain(|(_, expires)| now < *expires);
+        if page
+            .receipts
+            .iter()
+            .any(|(parameters, _)| parameters == &launch.parameters)
+        {
+            return Some(Reservation::Registered);
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let delivery = LaunchDelivery {
+            document,
+            id: id.clone(),
+            parameters: launch.parameters.clone(),
+            confirm_only: false,
         };
-        let (stage, receipt) = watch::channel(LaunchStage::ExpectingNavigation(
-            Instant::now() + Duration::from_secs(5),
-        ));
-        page.handoff = Some(Handoff { launch, stage });
-        Ok(Some(receipt))
+        let (stage, updates) = watch::channel(LaunchStage::Dispatched(now + REGISTRATION_TIMEOUT));
+        page.handoff = Some(Handoff { id, launch, stage });
+        Some(Reservation::Pending(PendingPost {
+            page: self,
+            delivery,
+            updates,
+        }))
     }
 }
 
-// A closed HTTP connection discards its pending code, even when another caller is waiting
-// for the same document. Its cleanup must never cancel a newer caller's reservation.
+pub struct LaunchDelivery {
+    pub document: u32,
+    pub id: String,
+    pub parameters: String,
+    pub confirm_only: bool,
+}
+
+enum Reservation<'a> {
+    Registered,
+    Pending(PendingPost<'a>),
+}
+
 struct PendingPost<'a> {
     page: &'a DialPage,
+    delivery: LaunchDelivery,
     updates: watch::Receiver<LaunchStage>,
 }
 
+impl PendingPost<'_> {
+    async fn wait(mut self, receiver: &Receiver) -> bool {
+        let send = |delivery: &LaunchDelivery| {
+            if receiver.shutdown.has_changed().is_err() {
+                return false;
+            }
+            if let Err(error) = (receiver.dispatch)(delivery) {
+                eprintln!("DIAL page command: {error}");
+                return false;
+            }
+            true
+        };
+        if !send(&self.delivery) {
+            return false;
+        }
+        loop {
+            let stage = *self.updates.borrow_and_update();
+            let deadline = match stage {
+                LaunchStage::Registered => return receiver.shutdown.has_changed().is_ok(),
+                LaunchStage::Rejected => return false,
+                LaunchStage::Dispatched(deadline) | LaunchStage::Navigating(deadline) => deadline,
+                LaunchStage::Registering { document, deadline } => {
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    if !self.delivery.confirm_only {
+                        self.delivery.document = document;
+                        self.delivery.confirm_only = true;
+                        if !send(&self.delivery) {
+                            return false;
+                        }
+                    }
+                    deadline
+                }
+            };
+            if !matches!(
+                time::timeout_at(deadline, self.updates.changed()).await,
+                Ok(Ok(()))
+            ) {
+                return false;
+            }
+        }
+    }
+}
+
+// A closed HTTP connection discards its pending receipt. An already-delivered
+// startup request can still reach Google, and its reply cannot complete a later POST.
 impl Drop for PendingPost<'_> {
     fn drop(&mut self) {
-        let mut state = self.page.0.lock().unwrap();
-        if state
+        let mut page = self.page.0.lock().unwrap();
+        if page
             .handoff
             .as_ref()
-            .is_some_and(|h| self.updates.same_channel(&h.stage.subscribe()))
+            .is_some_and(|handoff| handoff.id == self.delivery.id)
         {
-            state.handoff = None;
+            page.handoff = None;
         }
     }
 }
@@ -288,7 +356,7 @@ struct Receiver {
     shutdown: watch::Receiver<()>,
     description: String,
     page: DialPage,
-    dispatch: Box<dyn Fn(String, bool) -> Result<(), String> + Send + Sync>,
+    dispatch: Box<dyn Fn(&LaunchDelivery) -> Result<(), String> + Send + Sync>,
     launch: tokio::sync::Mutex<()>,
 }
 
@@ -302,12 +370,20 @@ impl DialServer {
     pub async fn start(
         uuid: &str,
         name: &str,
-        port: u16,
-        interface_name: &str,
         page: DialPage,
-        dispatch: impl Fn(String, bool) -> Result<(), String> + Send + Sync + 'static,
+        dispatch: impl Fn(&LaunchDelivery) -> Result<(), String> + Send + Sync + 'static,
     ) -> io::Result<Self> {
-        let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await?;
+        Self::listen(uuid, name, page, dispatch, true).await
+    }
+
+    async fn listen(
+        uuid: &str,
+        name: &str,
+        page: DialPage,
+        dispatch: impl Fn(&LaunchDelivery) -> Result<(), String> + Send + Sync + 'static,
+        advertise: bool,
+    ) -> io::Result<Self> {
+        let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
         let port = listener.local_addr()?.port();
         let (shutdown, stopping) = watch::channel(());
         let receiver = Arc::new(Receiver {
@@ -318,12 +394,13 @@ impl DialServer {
             launch: tokio::sync::Mutex::new(()),
         });
         let uuid = uuid.to_owned();
-        let interface_name = interface_name.to_owned();
         let task = tokio::spawn(async move {
-            tokio::join!(
-                serve_http(listener, receiver, stopping.clone()),
-                discover(&interface_name, &uuid, port, stopping),
-            );
+            let discovery = async {
+                if advertise {
+                    discover(&uuid, port, stopping.clone()).await;
+                }
+            };
+            tokio::join!(serve_http(listener, receiver, stopping.clone()), discovery);
         });
         Ok(Self {
             port,
@@ -438,35 +515,34 @@ async fn serve_connection(socket: TcpStream, receiver: Arc<Receiver>) -> io::Res
 }
 
 impl Receiver {
-    async fn launch(&self, parameters: String) -> bool {
-        let receipt = {
-            let _order = self.launch.lock().await;
-            let Ok(receipt) = self.page.prepare_launch(&parameters).await else {
-                return false;
-            };
-            let receipt = receipt.map(|updates| PendingPost {
-                page: &self.page,
-                updates,
-            });
-            if self.shutdown.has_changed().is_err() {
-                return false;
-            }
-            if let Err(error) = (self.dispatch)(parameters.clone(), false) {
-                eprintln!("DIAL page command: {error}");
-                return false;
-            }
-            receipt
+    async fn launch(&self, parameters: &str) -> StatusCode {
+        let launch = if parameters.is_empty() {
+            None
+        } else if let Some(launch) = PairingLaunch::parse(parameters) {
+            Some(launch)
+        } else {
+            return StatusCode::BAD_REQUEST;
         };
-        // A sender may poll Google before its DIAL response. Only the live HTTP request
-        // releases its code for native registration once the selected document is ready.
-        if let Some(mut receipt) = receipt {
-            let register =
-                || self.shutdown.has_changed().is_ok() && (self.dispatch)(parameters, true).is_ok();
-            if wait_for_handoff(&mut receipt.updates, register).await != HandoffResult::Ready {
-                return false;
+        let Ok(_order) = time::timeout(REQUEST_TIMEOUT, self.launch.lock()).await else {
+            return StatusCode::SERVICE_UNAVAILABLE;
+        };
+        let accepted = if self.shutdown.has_changed().is_err() {
+            false
+        } else if let Some(launch) = launch {
+            match self.page.reserve(launch) {
+                Some(Reservation::Registered) => true,
+                Some(Reservation::Pending(pending)) => pending.wait(self).await,
+                None => false,
             }
+        } else {
+            self.page.is_running()
+        };
+        if accepted {
+            StatusCode::CREATED
+        } else {
+            eprintln!("DIAL launch unavailable: no confirmed registration or ready page");
+            StatusCode::SERVICE_UNAVAILABLE
         }
-        self.shutdown.has_changed().is_ok()
     }
 
     async fn handle(&self, request: Request<Incoming>, local: SocketAddr) -> Response<Full<Bytes>> {
@@ -537,19 +613,12 @@ impl Receiver {
                     Ok(Ok(collected)) => {
                         let data = collected.to_bytes();
                         let form = String::from_utf8_lossy(&data);
-                        let pairs = form_urlencoded::parse(
-                            form.strip_prefix('?').unwrap_or(&form).as_bytes(),
-                        );
-                        let parameters = form_urlencoded::Serializer::new(String::new())
-                            .extend_pairs(pairs)
-                            .finish();
-                        if self.launch(parameters).await {
+                        let status = self.launch(form.strip_prefix('?').unwrap_or(&form)).await;
+                        if status == StatusCode::CREATED {
                             reply =
                                 reply.header(header::LOCATION, format!("{base}{APPLICATION}/run"));
-                            StatusCode::CREATED
-                        } else {
-                            StatusCode::SERVICE_UNAVAILABLE
                         }
+                        status
                     }
                 }
             }
@@ -563,17 +632,7 @@ impl Receiver {
     }
 }
 
-fn local_address(interface: &str) -> io::Result<Option<Ipv4Addr>> {
-    if !interface.is_empty() {
-        return Ok(if_addrs::get_if_addrs()?.into_iter().find_map(|address| {
-            if address.name == interface && !address.is_loopback() {
-                if let IpAddr::V4(ip) = address.ip() {
-                    return Some(ip);
-                }
-            }
-            None
-        }));
-    }
+fn local_address() -> io::Result<Option<Ipv4Addr>> {
     // A connected UDP socket asks the kernel for its multicast route without sending a packet.
     let route = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
     route.connect(GROUP)?;
@@ -650,7 +709,7 @@ fn searches_for_dial(packet: &[u8]) -> bool {
     })
 }
 
-async fn discover(interface: &str, uuid: &str, port: u16, mut shutdown: watch::Receiver<()>) {
+async fn discover(uuid: &str, port: u16, mut shutdown: watch::Receiver<()>) {
     let mut advert: Option<Advertisement> = None;
     let mut refresh = time::interval(Duration::from_secs(15));
     let mut broadcast = time::interval(Duration::from_secs(10));
@@ -660,7 +719,7 @@ async fn discover(interface: &str, uuid: &str, port: u16, mut shutdown: watch::R
             biased;
             _ = shutdown.changed() => break,
             _ = refresh.tick() => {
-                let address = match local_address(interface) {
+                let address = match local_address() {
                     Ok(address) => address,
                     Err(error) => { eprintln!("DIAL route: {error}"); None }
                 };
