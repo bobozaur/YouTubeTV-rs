@@ -173,6 +173,10 @@ def exercise_receiver(binary, directory, env, windows):
         process = subprocess.Popen([binary], env=env, stdout=log, stderr=log)
         try:
             receiver_id = await_value(hidden_discovery, "hidden receiver discovery")
+            await_value(
+                lambda: "Player uses full-frame compositing" in log_path.read_text(),
+                "WebKit to confirm full-frame compositing for the hidden player",
+            )
             initial = json.loads(config.read_bytes())
             assert set(initial) == {"version", "receiver", "autostart", "window"}
             assert set(initial["receiver"]) == {"uuid"}

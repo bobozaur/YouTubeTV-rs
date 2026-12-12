@@ -4659,7 +4659,7 @@ dependencies = [
 
 [[package]]
 name = "youtube-tv"
-version = "4.0.0"
+version = "4.0.1"
 dependencies = [
  "anyhow",
  "gtk",
@@ -4680,6 +4680,7 @@ dependencies = [
  "url",
  "uuid",
  "webkit2gtk",
+ "webkit2gtk-sys",
  "zbus",
 ]
 

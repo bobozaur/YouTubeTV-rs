@@ -52,7 +52,7 @@ Section: video
 Priority: optional
 Maintainer: YouTubeTV contributors <98585737+bobozaur@users.noreply.github.com>
 Homepage: https://github.com/bobozaur/YouTubeTV-rs
-Depends: libwebkit2gtk-4.1-0, libgtk-3-0t64, libayatana-appindicator3-1, gstreamer1.0-plugins-good, gstreamer1.0-libav, pulseaudio-utils, systemd
+Depends: libwebkit2gtk-4.1-0 (>= 2.42), libgtk-3-0t64, libayatana-appindicator3-1, gstreamer1.0-plugins-good, gstreamer1.0-libav, pulseaudio-utils, systemd
 Description: Linux desktop receiver for YouTube TV
  Watch YouTube TV and control playback from a paired phone.
 CONTROL

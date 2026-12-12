@@ -1,5 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
+    ffi::CStr,
     rc::Rc,
 };
 
@@ -16,6 +17,7 @@ use webkit2gtk::{
     UserContentInjectedFrames::TopFrame,
     UserContentManagerExt, UserScript, UserScriptInjectionTime, WebView, WebViewExt,
 };
+use webkit2gtk_sys as ffi;
 
 use crate::app::on_page_event;
 
@@ -160,9 +162,39 @@ fn evaluate(view: &WebView, script: &str) {
     );
 }
 
+// Music can alternate between the loading background and the finished song
+// details. Request full frames before the page creates its compositor, while
+// keeping hardware acceleration enabled.
+fn configure_player_compositing(settings: &webkit2gtk::Settings) {
+    let mut status = "WebKit has no partial compositing switch, using its default";
+    // SAFETY: We own the list until unref. Each in-range feature and its
+    // NUL-terminated identifier are borrowed from that list. The player holds
+    // the settings on the GTK thread for the duration of these calls.
+    unsafe {
+        let features = ffi::webkit_settings_get_all_features();
+        for index in 0..ffi::webkit_feature_list_get_length(features) {
+            let feature = ffi::webkit_feature_list_get(features, index);
+            let id = CStr::from_ptr(ffi::webkit_feature_get_identifier(feature));
+            if id != c"UseDamagingInformationForCompositing" {
+                continue;
+            }
+            ffi::webkit_settings_set_feature_enabled(settings.as_ptr(), feature, 0);
+            status = if ffi::webkit_settings_get_feature_enabled(settings.as_ptr(), feature) == 0 {
+                "Player uses full-frame compositing"
+            } else {
+                "WebKit kept partial compositing enabled for the player"
+            };
+            break;
+        }
+        ffi::webkit_feature_list_unref(features);
+    }
+    eprintln!("[YouTubeTV] {status}");
+}
+
 fn configure_player(app: &AppHandle, view: &WebView) {
     let manager = configure_remote(view);
     if let Some(settings) = WebViewExt::settings(view) {
+        configure_player_compositing(&settings);
         settings.set_media_playback_requires_user_gesture(false);
         settings.set_enable_mediasource(true);
         settings.set_enable_fullscreen(true);

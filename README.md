@@ -20,6 +20,8 @@ Install the Fedora x86_64 package with `sudo dnf install ./YouTubeTV-<version>-x
 
 The receiver requires a Wayland session. It requests fullscreen and focus through GTK. Your compositor decides where the window goes and whether it can take focus.
 
+The receiver requires WebKitGTK 2.42 or newer. To reduce flashing behind album art, the player asks WebKit to redraw the whole frame when it supports that option. Hardware acceleration stays enabled. This can increase GPU use, especially at high resolutions.
+
 Settings and receiver identity live in `$XDG_CONFIG_HOME/YouTubeTV/settings.json` (normally `~/.config/YouTubeTV/settings.json`). Upgrades keep the UUID, saved login and Show on playback preferences, and the WebKit profile. WebKitGTK stores its profile under `io.github.bobozaur.YouTubeTV` in the user's data directory. Sign in once in the WebKit receiver if you previously used a Chromium profile.
 
 Phones see the receiver as `YouTubeTV on <hostname>`. The OS chooses the network route and an available TCP port. LAN discovery uses DIAL/SSDP on UDP 1900. Phones need multicast access and access to the TCP port advertised by the receiver. DIAL accepts native `package:` senders and HTTPS YouTube origins.
