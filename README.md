@@ -20,6 +20,8 @@ Install the Fedora x86_64 package with `sudo dnf install ./YouTubeTV-<version>-x
 
 The receiver requires a Wayland session. It requests fullscreen and focus through GTK. Your compositor decides where the window goes and whether it can take focus.
 
+The receiver requires WebKitGTK 2.42 or newer. To reduce flashing behind album art, the player asks WebKit to redraw the whole frame when it supports that option. Hardware acceleration stays enabled. This can increase GPU use, especially at high resolutions.
+
 Settings and receiver identity live in `$XDG_CONFIG_HOME/YouTubeTV/settings.json` (normally `~/.config/YouTubeTV/settings.json`). Upgrades keep the UUID, saved login and Show on playback preferences, and the WebKit profile. WebKitGTK stores its profile under `io.github.bobozaur.YouTubeTV` in the user's data directory. Sign in once in the WebKit receiver if you previously used a Chromium profile.
 
 Phones see the receiver as `YouTubeTV on <hostname>`. The OS chooses the network route and an available TCP port. LAN discovery uses DIAL/SSDP on UDP 1900. Phones need multicast access and access to the TCP port advertised by the receiver. DIAL accepts native `package:` senders and HTTPS YouTube origins.
@@ -53,7 +55,7 @@ The automated tests cover the browser adapter, settings migration, DIAL, playbac
 
 WebKit uses an isolated JavaScript world for receiver observations. Tauri application commands are available only in the trusted local Settings window. Keep pairing tokens, account data and machine-specific configuration out of bug reports and repository files.
 
-DIAL handles LAN discovery and launch. The receiver passes launch parameters to the running YouTube TV page through Cobalt’s documented deep-link callback. The page registers the pairing code with YouTube under its existing screen identity. An idle receiver uses the TV app’s launch URL for its first pairing, a Classic/Music theme switch, or pairing when the deep-link callback is unavailable. YouTube removes the one-time code from the address during navigation. The receiver still verifies the registration for the submitted code. A launch is acknowledged after the matching registration succeeds. A failed launch leaves an active player in place. [DIAL specification](https://www.dial-multiscreen.org/dial/protocol-specification) · [Cobalt deep links](https://cobalt.googlesource.com/cobalt/+/d2bc3b69d823bbaf46d1c4355b23486a85a6d791/cobalt/doc/deep_links.md)
+DIAL handles LAN discovery and launch. The receiver uses Cobalt’s documented deep-link callback to pair with a running YouTube TV page. The callback carries the pairing code and the page’s current theme. The page registers the code with YouTube under its existing screen identity. YouTube can reject a controller that connects with a different theme, leaving the current cast playing. An idle receiver uses the TV app’s launch URL for its first pairing, a Classic/Music theme switch, or pairing when the deep-link callback is unavailable. YouTube removes the one-time code from the address during navigation. A launch is acknowledged after the matching registration succeeds. [DIAL specification](https://www.dial-multiscreen.org/dial/protocol-specification) · [Cobalt deep links](https://cobalt.googlesource.com/cobalt/+/d2bc3b69d823bbaf46d1c4355b23486a85a6d791/cobalt/doc/deep_links.md)
 
 HTML media events tell the receiver when video is playing. Media Session supplies desktop track details and controls. YouTube’s private Lounge protocol reports phone actions, connected phones and whether the queue will continue. If a phone briefly loses Wi-Fi or YouTube sends only part of the controller list, the receiver keeps the cast going. Once YouTube confirms the last phone has left, the receiver pauses and hides the player. The sleep lock stays on through a queued next item or an ad. [HTML media events](https://html.spec.whatwg.org/multipage/media.html#mediaevents) · [Media Session](https://www.w3.org/TR/mediasession/)
 
@@ -63,7 +65,7 @@ See [third-party notices](THIRD_PARTY_NOTICES.md) for attribution and licensing.
 
 ## Optional real receiver protocol test
 
-`tests/lounge-senders.cjs` is a dependency-free Node 24 client for the real YouTube Lounge/DIAL protocol. It is opt-in and is not run by `npm test`. Playback mode starts public media and checks that a second controller joins without interrupting playback. It then verifies a deliberate queue replacement by clearing the queue and starting a new selection. Use a receiver you have permission to test. For a silent test, use a muted or virtual audio output. Use a virtual display and an isolated hook for wake tests.
+`tests/lounge-senders.cjs` is a dependency-free Node 24 client for the real YouTube Lounge/DIAL protocol. It is opt-in and is not run by `npm test`. Playback mode starts public media and checks that a second controller joins without interrupting playback. The second controller then sends a playlist replacement using the active queue and waits for YouTube to push the new queue to both controllers. Use a receiver you have permission to test. For a silent test, use a muted or virtual audio output. Use a virtual display and an isolated hook for wake tests.
 
 ```sh
 ./scripts/container.sh native node tests/lounge-senders.cjs \

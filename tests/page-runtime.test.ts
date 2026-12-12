@@ -167,7 +167,7 @@ test('failed registration, duplicate packets and a second sender leave the curre
   f.fire('playing');
   wire.poll.chunk(packet);
   assert.equal(f.events('play-requested').length, 1);
-  f.command(pair('pairingCode=second&theme=m'));
+  f.command(pair('pairingCode=second&theme=cl'));
   assert.equal(f.navigations.length, 0);
   f.register('second', 503);
   assert.equal(f.events('pair-result').at(-1)?.registered, false);
@@ -179,6 +179,19 @@ test('failed registration, duplicate packets and a second sender leave the curre
   wire.receive('loungeStatus', status());
   assert.equal(f.events('final-disconnect').length, 1);
   assert.equal(f.video.paused, true);
+});
+
+test('a different app can request pairing without launching over the running cast', () => {
+  for (const [current, requested] of [['cl', 'm'], ['m', 'cl']]) {
+    const f = fixture(undefined, true, '?theme=' + current);
+    const wire = f.channel();
+    wire.receive('loungeStatus', status(a));
+    f.command(pair(`reversePairingCode=second&theme=${requested}&dialLaunch=watch&topic=music`));
+    assert.deepEqual(f.deepLinks, [`cobalt-dial:?reversePairingCode=second&theme=${current}`]);
+    assert.equal(f.navigations.length, 0);
+    f.register('second');
+    assert.equal(f.events('pair-result').at(-1)?.registered, true);
+  }
 });
 
 test('idle themes register through the startup URL, and a missing Cobalt callback affects only a warm launch', () => {

@@ -366,7 +366,7 @@ class Sender {
     let replaced;
     if (mode === "playback") {
       await waitFor("JoinedPlaybackAndQueue", () => isPlaying(b, firstVideo) && position(b) > before.position
-        && sameQueue(b.state.queue, [firstVideo, secondVideo]), { timeout: 30_000, refresh: [b] });
+        && sameQueue(b.state.queue, [firstVideo, secondVideo]), { timeout: 30_000 });
       checkpoint("B-joined-without-play");
       const joined = b.snapshot();
       verify("JoinRetainsCurrentVideo", joined.video === before.video && isPlaying(b, firstVideo));
@@ -374,24 +374,26 @@ class Sender {
       // Pairing can take longer on a cold receiver. A jump beyond elapsed wall time is still a seek.
       verify("JoinPositionAdvances", joined.position > before.position && joined.position <= before.position + (Date.now() - beforeTime) / 1000 + 5);
       verify("ExclusiveBeforeReplacement", exactMembers(a, [a, b]) && exactMembers(b, [a, b]));
-      // Selecting a video can leave the prior queue in place. Clear it explicitly before replacing it.
-      await b.command("clearPlaylist");
-      await waitFor("DeliberateClear", () => [a, b].every(sender => sender.state.queue.length === 0), { refresh: [a, b] });
-      checkpoint("B-cleared-queue");
-      verify("DeliberateClearEmptiesQueue", true);
-
+      const listId = b.state.listId;
+      verify("SharedActiveQueue", typeof listId === "string" && !!listId && listId === a.state.listId);
       const revisions = [a.playbackRevision, b.playbackRevision];
+      // Android sends PLAYLIST_SET with the active list ID for a playlist replacement.
+      // Keep the old queue in place until the replacement request reaches the receiver.
       await b.command("setPlaylist", {
-        videoId: replacementVideo, videoIds: replacementVideo, currentIndex: 0, currentTime: 0,
+        listId, videoId: replacementVideo, videoIds: replacementVideo, currentIndex: 0, currentTime: 0,
+        eventDetails: JSON.stringify({ eventType: "PLAYLIST_SET", videoIds: [replacementVideo] }),
+        sourceDeviceType: "REMOTE_CONTROL", videoEntry: JSON.stringify({ videoId: replacementVideo }),
+        audioOnly: theme === "m", playbackState: "PLAYING", prioritizeMobileSenderPlaybackStateOnConnection: true,
       });
       startedVideos.add(replacementVideo);
-      await waitFor("ReplacedPlaybackAndQueue", () => [a, b].every((sender, index) =>
+      // Asking for nowPlaying would hide a missing push to the first controller.
+      await waitFor("BothControllersReceiveReplacement", () => [a, b].every((sender, index) =>
         sender.playbackRevision > revisions[index] && isPlaying(sender, replacementVideo)
-        && sameQueue(sender.state.queue, [replacementVideo])), { timeout: 55_000, refresh: [a, b] });
+        && sameQueue(sender.state.queue, [replacementVideo])), { timeout: 55_000 });
       checkpoint("B-replaced-queue");
       replaced = b.snapshot();
       verify("DeliberatePlayAppliesRequestedVideo", a.snapshot().video === videoAlias(replacementVideo) && replaced.video === videoAlias(replacementVideo));
-      verify("DeliberateReplacementKeepsOnlyRequestedVideo", sameQueue(replaced.queue, [videoAlias(replacementVideo)]));
+      verify("DeliberateReplacementKeepsOnlyRequestedVideo", [a, b].every(sender => sameQueue(sender.state.queue, [replacementVideo])));
       verify("ReplacementVideoPlaying", isPlaying(b, replacementVideo));
     } else {
       checkpoint("B-connected");

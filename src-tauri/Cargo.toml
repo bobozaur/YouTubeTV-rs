@@ -1,6 +1,6 @@
 [package]
 name = "youtube-tv"
-version = "4.0.0"
+version = "4.0.1"
 edition = "2021"
 license = "MIT"
 description = "Linux desktop receiver for YouTube TV"
@@ -27,6 +27,8 @@ tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 webkit2gtk = { version = "=3.1.0", features = ["v2_40"] }
+# The high-level bindings omit WebKit's per-view feature API.
+webkit2gtk-sys = { version = "=3.1.0", features = ["v2_42"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 [dev-dependencies]

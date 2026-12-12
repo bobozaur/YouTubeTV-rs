@@ -4,7 +4,7 @@ Release: 1
 Summary: Linux desktop receiver for YouTube TV
 License: MIT
 URL: https://github.com/bobozaur/YouTubeTV-rs
-Requires: webkit2gtk4.1, gtk3, libayatana-appindicator-gtk3
+Requires: webkit2gtk4.1 >= 2.42, gtk3, libayatana-appindicator-gtk3
 Requires: gstreamer1-plugins-good, gstreamer1-plugin-libav
 Requires: pulseaudio-utils, systemd
 Requires(posttrans): alternatives

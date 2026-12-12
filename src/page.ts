@@ -95,7 +95,8 @@ export function installPageAdapter(page: PageWindow & typeof globalThis): void {
 
   function pair(command: Extract<PageCommand, { type: 'pair' }>): void {
     const form = new URLSearchParams(command.parameters);
-    const code = form.get('pairingCode') || form.get('reversePairingCode');
+    const codeKey = form.get('pairingCode') ? 'pairingCode' : 'reversePairingCode';
+    const code = form.get(codeKey);
     const theme = form.get('theme');
     if (!code || (theme !== null && theme !== 'cl' && theme !== 'm')) {
       result(command.id, false, 'unsupported-pairing-parameters');
@@ -131,10 +132,9 @@ export function installPageAdapter(page: PageWindow & typeof globalThis): void {
       return;
     }
 
-    // Keep an active document in its current theme. The sender supplies its
-    // actual theme on the subsequent Lounge connection.
-    const link = new URLSearchParams(form);
-    if (switching) link.delete('theme');
+    // The TV page can act on dialLaunch and topic even during a deep link.
+    // Pair in the running theme and let YouTube handle theme compatibility on bind.
+    const link = new URLSearchParams({ [codeKey]: code, theme: currentTheme });
     pending = request;
     try {
       for (const listener of listeners) listener('cobalt-dial:?' + link.toString());
