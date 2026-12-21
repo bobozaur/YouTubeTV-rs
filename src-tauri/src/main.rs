@@ -13,6 +13,8 @@ use anyhow::{bail, Context, Result};
 use config::ConfigStore;
 use std::path::PathBuf;
 
+const WEBKIT_INVISIBLE_PLAYBACK: &str = "WEBKIT_GST_ALLOW_PLAYBACK_OF_INVISIBLE_VIDEOS";
+
 fn run() -> Result<i32> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--version") {
@@ -41,6 +43,9 @@ fn run() -> Result<i32> {
         .load()
         .with_context(|| format!("Cannot load {}", path.display()))?;
     std::env::set_var("GDK_BACKEND", "wayland");
+    // Music hides its video behind album art. WebKit otherwise suspends the
+    // muted pipeline, so the song stops advancing and YouTube times out.
+    std::env::set_var(WEBKIT_INVISIBLE_PLAYBACK, "1");
     let audio_id = format!("io.github.bobozaur.YouTubeTV.{}", uuid::Uuid::new_v4());
     // Let WebKit open audio on the system default even if the server remembers another route.
     std::env::set_var("PULSE_SINK", audio::DEFAULT_SINK);

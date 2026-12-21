@@ -10,7 +10,7 @@ The receiver runs YouTube’s TV web application, which manages sign-in, playbac
 - Play opens the player fullscreen and requests focus. Turning off Show on playback keeps a hidden player hidden. The player’s Close button hides the window in the tray and keeps the cast running. Pause hides the window. When the last phone leaves, the receiver pauses and hides the player. Tray Quit exits the receiver.
 - Joining a cast keeps the current video, position and queue. Playback continues when one phone leaves and another remains connected.
 - Choose your audio output in Linux Sound settings. Phone and receiver volume and mute controls change system volume and mute.
-- Starting or resuming playback runs the optional machine command. Pairing alone leaves the TV asleep. The command can wake a display or perform another local action. Playback continues if the command fails.
+- Starting or resuming content emits a desktop playback signal and runs the optional machine command. Pairing alone leaves the TV asleep. The command can wake a display or perform another local action. Playback continues if the command fails.
 - Pause and the end of the queue hide the player and release the playback sleep locks. Queued next items, autoplay, loop playback, ads and buffering keep the playback session active.
 - Each desktop user has independent receiver settings and browser state.
 
@@ -26,7 +26,7 @@ Settings and receiver identity live in `$XDG_CONFIG_HOME/YouTubeTV/settings.json
 
 Phones see the receiver as `YouTubeTV on <hostname>`. The OS chooses the network route and an available TCP port. LAN discovery uses DIAL/SSDP on UDP 1900. Phones need multicast access and access to the TCP port advertised by the receiver. DIAL accepts native `package:` senders and HTTPS YouTube origins.
 
-Use an optional [machine hook](integrations/hooks.md) if playback needs to wake a sleeping display. Edit the hook in `settings.json` while the app is closed. Existing command and D-Bus wake settings migrate to `hooks.onPlay`. Home Assistant configurations require a machine command. Desktop idle automation stays independent. During playback, including hidden playback, the receiver holds a logind idle lock and adds a sleep lock where permitted.
+Use the [playback integration](integrations/hooks.md) if playback needs to wake a sleeping display. An existing desktop controller can subscribe on the session D-Bus, or you can configure a machine hook in `settings.json` while the app is closed. Existing hooks and wake settings remain supported. Desktop idle automation stays independent. During playback, including hidden playback, the receiver holds a logind idle lock and adds a sleep lock where permitted.
 
 ## Controls
 
@@ -77,5 +77,7 @@ See [third-party notices](THIRD_PARTY_NOTICES.md) for attribution and licensing.
 The receiver name is checked before pairing; its default is `YouTubeTV Test`. Each sender uses a distinct generated identity and independent persistent Lounge session. Playback mode checks real playing state, initial queue, second-controller join without replacement, advancing position, deliberate replacement playlist, and continued playback after the first sender leaves. The default replacement reuses the first public video with a shorter queue; same-video playlist updates are not assumed to seek. `--replacement-video` optionally selects another public video. The client decodes both observed comma-separated and JSON-array expanded queues, then terminates the final sender normally. Receiver-side observations are required to confirm the final pause/hide behavior.
 
 Use `--theme cl` for YouTube or `--theme m` for YouTube Music. Each theme has a playable test queue. Use `--mode connect-only` to check pairing, membership and departures without starting media. Playback checks require YouTube to report playing media with advancing timestamps. Actual phone app versions may differ in how they handle an automatic initial playlist.
+
+Use `--mode muted-music` with an isolated receiver and virtual audio output. This test sets the system volume to zero and leaves it muted. It checks that YouTube Music keeps advancing through a track change while album art hides the video.
 
 Results contain aliased sender and video labels. The output directory is mode 700 and raw traces and results are mode 600. Raw traces contain temporary pairing and session credentials and must stay private and untracked. Use a new directory for each run because existing files are appended.

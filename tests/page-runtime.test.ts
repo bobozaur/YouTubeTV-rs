@@ -323,3 +323,66 @@ test('cue, buffering, ad ends and loop mode preserve the distinction between pla
   wire.report('onStateChange', { state: '0', cpn: 'content' });
   assert.equal(f.events('playback').at(-1)?.hasNext, undefined);
 });
+
+test('preroll retains Play intent and content confirmation also supports repeated Play', () => {
+  const f = fixture(), wire = f.channel();
+  wire.receive('play', {});
+  f.video.paused = false;
+  f.video.ad = true;
+  f.fire('playing');
+  assert.equal(f.events('playback').at(-1)?.advertisement, true);
+  assert.equal(f.events('playback').at(-1)?.intentional, false);
+
+  f.video.ad = false;
+  f.video.currentTime = 0;
+  f.fire('timeupdate');
+  f.video.currentTime = 0.25;
+  f.fire('timeupdate');
+  assert.equal(f.events('playback').at(-1)?.advertisement, undefined);
+  assert.equal(f.events('playback').at(-1)?.intentional, true);
+
+  wire.receive('play', {});
+  f.pendingTimers();
+  assert.equal(f.events('playback').filter(event => event.intentional).length, 2);
+
+  wire.report('onStateChange', { videoId: 'original', state: '1', cpn: 'content' });
+  wire.receive('setPlaylist', { videoId: 'original', videoIds: 'original,next', playbackState: 'PLAYING' });
+  f.fire('waiting');
+  f.fire('playing');
+  assert.equal(f.events('play-requested').length, 2);
+  assert.equal(f.events('playback').at(-1)?.intentional, false);
+});
+
+test('confirmed pause cancels buffering and pending Play without media metadata', () => {
+  const f = fixture(), wire = f.channel();
+  const id = 'a4d85327-d382-4b54-ab30-7cb9e36034a3';
+  f.session.metadata.title = '';
+  wire.receive('play', {});
+  f.fire('waiting');
+  assert.equal(f.events('playback').at(-1)?.phase, 'buffering');
+  assert.equal(f.events('media').length, 0);
+
+  f.command({ type: 'confirm-pause', id });
+  assert.deepEqual(f.observations.at(-1), { type: 'pause-result', id, paused: true });
+  assert.equal(f.events('playback').at(-1)?.phase, 'paused');
+  f.video.paused = false;
+  f.fire('playing');
+  assert.equal(f.video.paused, true);
+  assert.equal(f.events('playback').at(-1)?.phase, 'paused');
+
+  wire.receive('play', {});
+  f.video.paused = false;
+  f.fire('playing');
+  assert.equal(f.events('playback').at(-1)?.intentional, true);
+  assert.equal(f.events('playback').at(-1)?.phase, 'playing');
+});
+
+test('confirmed pause on idle does not block a future playback start', () => {
+  const f = fixture();
+  const id = 'a4d85327-d382-4b54-ab30-7cb9e36034a3';
+  f.command({ type: 'confirm-pause', id });
+  assert.deepEqual(f.observations.at(-1), { type: 'pause-result', id, paused: true });
+  f.video.paused = false;
+  f.fire('playing');
+  assert.equal(f.events('playback').at(-1)?.phase, 'playing');
+});

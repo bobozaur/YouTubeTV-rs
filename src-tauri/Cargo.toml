@@ -1,6 +1,6 @@
 [package]
 name = "youtube-tv"
-version = "4.0.1"
+version = "4.1.1"
 edition = "2021"
 license = "MIT"
 description = "Linux desktop receiver for YouTube TV"

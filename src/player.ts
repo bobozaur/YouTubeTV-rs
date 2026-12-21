@@ -54,7 +54,8 @@ export class Player {
   private intent: 'play' | 'pause' | undefined;
   private phase: PlaybackPhase = 'idle';
   private active = false;
-  private departed = false;
+  private playbackBlocked = false;
+  private adPosition: number | undefined;
   private key = '';
   private trackKey = '';
   private trackId = '';
@@ -74,7 +75,7 @@ export class Player {
   constructor(private page: Window, private emit: Emit) {
     this.media = mediaSession(page.navigator.mediaSession);
     const doc = page.document;
-    for (const event of ['play', 'playing', 'waiting', 'pause', 'ended', 'emptied', 'error', 'volumechange']) {
+    for (const event of ['play', 'playing', 'waiting', 'pause', 'ended', 'emptied', 'error', 'volumechange', 'timeupdate']) {
       doc.addEventListener(event, this.onMedia, true);
     }
     // Sample the position for MPRIS even when the timeupdate cadence changes.
@@ -88,7 +89,7 @@ export class Player {
   }
 
   requestPlay(alreadyPlaying = false): void {
-    this.departed = false;
+    this.playbackBlocked = false;
     this.intent = 'play';
     this.emit({ type: 'play-requested' });
     if (alreadyPlaying) {
@@ -113,7 +114,9 @@ export class Player {
       }
       if ((typeof videoId === 'string' && videoId || typeof fields.listId === 'string' && fields.listId)
         && (fields.playbackState === undefined || fields.playbackState === 'PLAYING')) {
-        this.requestPlay();
+        // A playlist replacement can keep the current content playing without
+        // issuing Play. It must not leave intent for a later buffering recovery.
+        if (!(this.active && this.content && this.content === videoId)) this.requestPlay();
       } else {
         this.intent = fields.playbackState === 'PAUSED' || fields.playbackState === 'CUED' ? 'pause' : undefined;
       }
@@ -184,7 +187,7 @@ export class Player {
   }
 
   finalDisconnect(): void {
-    this.departed = true;
+    this.playbackBlocked = true;
     this.intent = undefined;
     this.active = false;
     this.ending = undefined;
@@ -196,6 +199,10 @@ export class Player {
   }
 
   control(command: Exclude<PageCommand, { type: 'pair' | 'system-volume' }>): void {
+    if (command.type === 'confirm-pause') {
+      this.confirmPause(command.id);
+      return;
+    }
     const video = this.receiverVideo();
     const action = command.type === 'toggle' ? (video && !video.paused && !video.ended ? 'pause' : 'play') : command.type;
     if (action === 'play' || action === 'pause') {
@@ -219,16 +226,44 @@ export class Player {
     }
   }
 
-  private receiverVideo(): HTMLVideoElement | undefined {
+  private confirmPause(id: string): void {
+    const engaged = this.engaged || Array.from(this.receiverVideos()).some(video => !video.paused && !video.ended);
+    if (engaged) this.playbackBlocked = true;
+    this.intent = undefined;
+    this.ending = undefined;
+    this.adPosition = undefined;
+    try {
+      if (engaged) this.media.invoke('pause');
+    } catch {
+      this.emit({ type: 'diagnostic', code: 'player-pause-handler-failed' });
+    }
+    // Cancel an outstanding play() or an asynchronous site pause, including
+    // a buffering element. New deliberate Play releases the playback block.
+    const videos = this.receiverVideos();
+    for (const video of videos) video.pause();
+    const paused = Array.from(videos).every(video => video.paused);
+    if (paused && engaged) {
+      this.intent = 'pause';
+      this.paused();
+    }
+    this.emit({ type: 'pause-result', id, paused });
+  }
+
+  private receiverVideos(): NodeListOf<HTMLVideoElement> {
     const doc = this.page.document;
     // The watch container excludes home-screen previews. The main player also
     // exposes this class when the fixed container ID is absent.
     const root = doc.getElementById('ytlr-player__player-container');
-    const videos = root ? root.querySelectorAll<HTMLVideoElement>('video.html5-main-video')
+    return root ? root.querySelectorAll<HTMLVideoElement>('video.html5-main-video')
       : doc.querySelectorAll<HTMLVideoElement>('.html5-video-player video.html5-main-video');
+  }
+
+  private receiverVideo(): HTMLVideoElement | undefined {
+    const videos = this.receiverVideos();
     const video = videos.length === 1 ? videos[0] : undefined;
     if (video !== this.video) {
       this.video = video;
+      this.adPosition = undefined;
       this.ending = undefined;
       this.nativeEnd = false;
       this.clearTrack();
@@ -247,13 +282,23 @@ export class Player {
       case 'play':
         if ((this.phase === 'idle' || this.phase === 'paused') && !this.intent
           && this.page.navigator.userActivation?.isActive) this.requestPlay();
+        if (this.playbackBlocked) video.pause();
         break;
       case 'playing':
-        if (this.departed) {
+        if (this.playbackBlocked) {
           video.pause();
           break;
         }
         if (!video.paused && !video.ended) this.playing();
+        break;
+      case 'timeupdate':
+        // A preroll can hand the same element back without a new playing event.
+        // Wait for content to advance with the ad markers gone.
+        if (this.adPosition !== undefined && !this.playbackBlocked && !video.paused && !video.ended
+          && !video.seeking && video.readyState >= 3) {
+          if (!this.ad(video) && video.currentTime > this.adPosition) this.playing();
+          else this.adPosition = video.currentTime;
+        }
         break;
       case 'waiting':
       case 'emptied':
@@ -316,9 +361,16 @@ export class Player {
   }
 
   private playing(): void {
+    const video = this.video;
     this.active = true;
     this.ending = undefined;
     this.nativeEnd = false;
+    if (video && this.ad(video)) {
+      this.adPosition = video.currentTime;
+      this.observe('playing', false, undefined, true);
+      return;
+    }
+    this.adPosition = undefined;
     const intentional = this.intent === 'play';
     this.intent = undefined;
     this.observe('playing', intentional);
@@ -333,12 +385,12 @@ export class Player {
     this.sample();
   }
 
-  private observe(phase: PlaybackPhase, intentional = false, hasNext?: boolean): void {
-    const key = phase + '/' + String(hasNext);
+  private observe(phase: PlaybackPhase, intentional = false, hasNext?: boolean, advertisement = false): void {
+    const key = phase + '/' + String(hasNext) + '/' + String(advertisement);
     this.phase = phase;
     if (this.key !== key || intentional) {
       this.key = key;
-      this.emit({ type: 'playback', phase, intentional, hasNext });
+      this.emit({ type: 'playback', phase, intentional, hasNext, ...(advertisement ? { advertisement } : {}) });
     }
   }
 

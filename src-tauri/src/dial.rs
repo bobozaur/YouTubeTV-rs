@@ -192,6 +192,15 @@ impl DialPage {
         self.0.lock().unwrap().document
     }
 
+    pub(crate) fn ready_document(&self) -> Option<u32> {
+        let page = self.0.lock().unwrap();
+        if page.ready && !page.loading {
+            page.document
+        } else {
+            None
+        }
+    }
+
     pub fn page_ready(&self, document: u32) -> bool {
         let mut page = self.0.lock().unwrap();
         if page.document != Some(document) || page.loading {

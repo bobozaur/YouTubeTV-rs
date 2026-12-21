@@ -1,40 +1,68 @@
 use std::{
     collections::HashMap,
+    future::Future,
+    pin::Pin,
     sync::{Arc, Mutex, MutexGuard},
     time::Instant,
 };
 
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use zbus::{
     connection::Builder,
     fdo,
+    object_server::SignalEmitter,
     zvariant::{ObjectPath, OwnedObjectPath, Value},
 };
 
-use crate::playback::{MediaPlayback, MediaTrack, PageCommand};
+use crate::playback::{MediaPlayback, MediaTrack, PageCommand, PlaybackStart};
 
 const PATH: &str = "/org/mpris/MediaPlayer2";
+const NAME: &str = "org.mpris.MediaPlayer2.youtube_tv";
 const PLAYER_INTERFACE: &str = "org.mpris.MediaPlayer2.Player";
 const MICROSECONDS: f64 = 1_000_000.0;
 
-pub(crate) async fn serve(
+pub(crate) async fn serve<F>(
     mut updates: watch::Receiver<Option<MediaTrack>>,
+    mut starts: mpsc::Receiver<PlaybackStart>,
     send: impl Fn(PageCommand) + Send + Sync + 'static,
-) -> zbus::Result<()> {
+    pause: impl Fn() -> F + Send + Sync + 'static,
+) -> zbus::Result<()>
+where
+    F: Future<Output = Result<(), String>> + Send + 'static,
+{
     let player = Player {
         state: Arc::new(Mutex::new(MediaState::new(
             updates.borrow_and_update().clone(),
         ))),
         send: Arc::new(send),
+        pause: Arc::new(move || Box::pin(pause())),
     };
     let connection = Builder::session()?
         .serve_at(PATH, Root)?
         .serve_at(PATH, player.clone())?
-        .name("org.mpris.MediaPlayer2.youtube_tv")?
+        .serve_at(PATH, Playback)?
+        .name(NAME)?
         .build()
         .await?;
 
-    while updates.changed().await.is_ok() {
+    let playback = connection
+        .object_server()
+        .interface::<_, Playback>(PATH)
+        .await?;
+    loop {
+        tokio::select! {
+            start = starts.recv() => {
+                let Some(start) = start else { break };
+                // GLib's Linux clock shares CLOCK_MONOTONIC with session consumers.
+                let now = gtk::glib::monotonic_time() as u64;
+                let elapsed = u64::try_from(start.at.elapsed().as_micros()).unwrap_or(u64::MAX);
+                Playback::playback_started(playback.signal_emitter(), start.intentional, now.saturating_sub(elapsed)).await?;
+                continue;
+            }
+            changed = updates.changed() => {
+                if changed.is_err() { break; }
+            }
+        }
         let next = MediaState::new(updates.borrow_and_update().clone());
         let (properties, seeked) = {
             let mut state = player.state();
@@ -60,6 +88,18 @@ pub(crate) async fn serve(
         }
     }
     Ok(())
+}
+
+struct Playback;
+
+#[zbus::interface(name = "io.github.bobozaur.YouTubeTV.Playback")]
+impl Playback {
+    #[zbus(signal)]
+    async fn playback_started(
+        emitter: &SignalEmitter<'_>,
+        intentional: bool,
+        monotonic_usec: u64,
+    ) -> zbus::Result<()>;
 }
 
 struct Root;
@@ -118,7 +158,10 @@ impl Root {
 struct Player {
     state: Arc<Mutex<MediaState>>,
     send: Arc<dyn Fn(PageCommand) + Send + Sync>,
+    pause: Arc<dyn Fn() -> PauseFuture + Send + Sync>,
 }
+
+type PauseFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
 impl Player {
     fn state(&self) -> MutexGuard<'_, MediaState> {
@@ -144,9 +187,8 @@ impl Player {
         self.dispatch(command);
     }
 
-    fn pause(&self) {
-        let command = self.state().is_playing().then_some(PageCommand::Pause);
-        self.dispatch(command);
+    async fn pause(&self) -> fdo::Result<()> {
+        (self.pause)().await.map_err(fdo::Error::Failed)
     }
 
     fn play(&self) {
@@ -194,10 +236,9 @@ impl Player {
     }
 
     #[zbus(property)]
-    fn set_rate(&self, rate: f64) -> fdo::Result<()> {
+    async fn set_rate(&self, rate: f64) -> fdo::Result<()> {
         if rate == 0.0 {
-            self.pause();
-            Ok(())
+            self.pause().await
         } else if rate == self.state().rate() {
             Ok(())
         } else {
@@ -258,9 +299,9 @@ impl Player {
         self.state().track.is_some()
     }
 
-    #[zbus(property)]
+    #[zbus(property(emits_changed_signal = "const"))]
     fn can_pause(&self) -> bool {
-        self.state().track.is_some()
+        true
     }
 
     #[zbus(property)]
@@ -408,7 +449,6 @@ impl MediaState {
         }
         for (name, previous, current) in [
             ("CanPlay", self.track.is_some(), next.track.is_some()),
-            ("CanPause", self.track.is_some(), next.track.is_some()),
             ("CanGoNext", self.can_next(), next.can_next()),
             ("CanGoPrevious", self.can_previous(), next.can_previous()),
             ("CanSeek", self.can_seek(), next.can_seek()),
@@ -448,6 +488,97 @@ mod tests {
     use super::*;
     use crate::playback::MediaPosition;
     use std::time::Duration;
+    use tokio::sync::oneshot;
+    use zbus::{export::futures_core::Stream, Connection, Proxy};
+
+    async fn next_message<S: Stream + Unpin>(stream: &mut S) -> S::Item {
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)),
+        )
+        .await
+        .expect("session-bus message timed out")
+        .expect("session-bus stream ended")
+    }
+
+    #[tokio::test]
+    #[ignore = "run under dbus-run-session"]
+    async fn session_bus_signals_and_acknowledges_pause_without_metadata() {
+        let client = Connection::session().await.unwrap();
+        let bus = fdo::DBusProxy::new(&client).await.unwrap();
+        let mut acquired = bus
+            .receive_name_owner_changed_with_args(&[(0, NAME)])
+            .await
+            .unwrap();
+        let (_updates, input) = watch::channel(None);
+        let (starts, events) = mpsc::channel(1);
+        let (pauses, mut requests) = mpsc::channel::<oneshot::Sender<Result<(), String>>>(1);
+        let service = tokio::spawn(serve(
+            input,
+            events,
+            |_| unreachable!(),
+            move || {
+                let pauses = pauses.clone();
+                async move {
+                    let (reply, result) = oneshot::channel();
+                    pauses.send(reply).await.unwrap();
+                    result.await.unwrap()
+                }
+            },
+        ));
+        next_message(&mut acquired).await;
+        let player = Proxy::new(&client, NAME, PATH, PLAYER_INTERFACE)
+            .await
+            .unwrap();
+        assert_eq!(
+            player
+                .get_property::<String>("PlaybackStatus")
+                .await
+                .unwrap(),
+            "Stopped"
+        );
+        assert!(player.get_property::<bool>("CanPause").await.unwrap());
+
+        for result in [Ok(()), Err("The receiver page changed".to_owned())] {
+            let player = player.clone();
+            let call = tokio::spawn(async move { player.call::<_, _, ()>("Pause", &()).await });
+            let reply = tokio::time::timeout(Duration::from_secs(3), requests.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                !call.is_finished(),
+                "Pause returned before the renderer replied"
+            );
+            let success = result.is_ok();
+            reply.send(result).unwrap();
+            assert_eq!(call.await.unwrap().is_ok(), success);
+        }
+
+        let playback = Proxy::new(&client, NAME, PATH, "io.github.bobozaur.YouTubeTV.Playback")
+            .await
+            .unwrap();
+        let mut started = playback.receive_signal("PlaybackStarted").await.unwrap();
+        let earlier = Instant::now() - Duration::from_secs(2);
+        starts
+            .send(PlaybackStart {
+                at: earlier,
+                intentional: true,
+            })
+            .await
+            .unwrap();
+        let message = next_message(&mut started).await;
+        let (intentional, timestamp) = message.body().deserialize::<(bool, u64)>().unwrap();
+        let age = gtk::glib::monotonic_time() as u64 - timestamp;
+        assert!(intentional);
+        assert!(
+            (1_990_000..3_000_000).contains(&age),
+            "unexpected event age {age}"
+        );
+
+        drop(starts);
+        service.await.unwrap().unwrap();
+    }
 
     fn track(id: &str) -> MediaTrack {
         MediaTrack {

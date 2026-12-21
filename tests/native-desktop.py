@@ -1,4 +1,4 @@
-"""Exercise hidden receiver startup, DIAL and native Settings."""
+"""Exercise hidden receiver startup, DIAL, desktop D-Bus and native Settings."""
 
 import json
 import os
@@ -169,6 +169,16 @@ def exercise_receiver(binary, directory, env, windows):
         except URLError:
             return None
 
+    def desktop_interfaces():
+        result = subprocess.run(
+            ["gdbus", "introspect", "--session", "--xml", "--dest", "org.mpris.MediaPlayer2.youtube_tv",
+             "--object-path", "/org/mpris/MediaPlayer2"],
+            env=env, capture_output=True, text=True, timeout=3,
+        )
+        if result.returncode:
+            return None
+        return ElementTree.ElementTree(ElementTree.fromstring(result.stdout))
+
     with log_path.open("w+") as log:
         process = subprocess.Popen([binary], env=env, stdout=log, stderr=log)
         try:
@@ -187,6 +197,12 @@ def exercise_receiver(binary, directory, env, windows):
             hidden(windows)
 
             assert receiver_id == f'uuid:{initial["receiver"]["uuid"]}'
+            interfaces = await_value(desktop_interfaces, "receiver session D-Bus interfaces")
+            player = interfaces.find("interface[@name='org.mpris.MediaPlayer2.Player']")
+            assert player.find("method[@name='Pause']") is not None
+            playback = interfaces.find("interface[@name='io.github.bobozaur.YouTubeTV.Playback']")
+            signal = playback.find("signal[@name='PlaybackStarted']")
+            assert [argument.attrib["type"] for argument in signal.findall("arg")] == ["b", "t"]
             assert not control_socket.exists()
             cli(binary, env)
             hidden(windows)

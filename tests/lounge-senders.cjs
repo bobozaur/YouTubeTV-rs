@@ -15,8 +15,10 @@ for (let i = 0; i < argv.length; i += 2) {
   values[argv[i]] = argv[i + 1];
 }
 const dialUrl = values["--dial-url"], expectedName = values["--receiver-name"] || "YouTubeTV Test", mode = values["--mode"] || "playback";
-const theme = values["--theme"] || "cl";
-if (!dialUrl || !values["--out"] || !["playback", "connect-only"].includes(mode) || !["cl", "m"].includes(theme)) {
+const mutedMusic = mode === "muted-music";
+const theme = values["--theme"] || (mutedMusic ? "m" : "cl");
+if (!dialUrl || !values["--out"] || !["playback", "connect-only", "muted-music"].includes(mode)
+    || !["cl", "m"].includes(theme) || (mutedMusic && theme !== "m")) {
   console.error(JSON.stringify({ kind: "failure", stage: "MissingOrInvalidArguments" }));
   process.exit(2);
 }
@@ -37,8 +39,10 @@ for (const file of [rawPath, safePath]) {
   fs.closeSync(fd);
 }
 const started = Date.now(), identities = new Map(), videos = new Map();
-const firstVideo = values["--video"] || (theme === "m" ? "dQw4w9WgXcQ" : "aqz-KE-bpKQ");
-const secondVideo = theme === "m" ? "4fndeDfaWCg" : "jNQXAC9IVRw";
+// Album-art tracks keep the video out of WebKit's viewport during playback.
+const [first, secondVideo] = mutedMusic ? ["lYBUbBu4W08", "5w3rRFWzjcM"]
+  : theme === "m" ? ["dQw4w9WgXcQ", "4fndeDfaWCg"] : ["aqz-KE-bpKQ", "jNQXAC9IVRw"];
+const firstVideo = values["--video"] || first;
 if (!/^[A-Za-z0-9_-]{11}$/.test(firstVideo) || firstVideo === secondVideo) {
   console.error(JSON.stringify({ kind: "failure", stage: "InvalidFirstVideo" })); process.exit(2);
 }
@@ -122,6 +126,7 @@ class Sender {
       if (name === "c") this.sid = params;
       if (name === "S") this.gsessionid = params;
       raw("event", { sender: this.label, aid, name, params });
+      if (name === "onVolumeChanged") this.mutedAtZero = String(params?.volume) === "0" && String(params?.muted) === "true";
       if (name === "playlistModified" && params?.videoIds !== void 0) this.state.queue = String(params.videoIds).split(",").filter(Boolean);
       if (name === "nowPlaying" || name === "onStateChange") {
         if (name === "nowPlaying" && !params?.videoId) {
@@ -300,7 +305,7 @@ class Sender {
   const isPlaying = (sender, video) => sender.state.videoId === video && String(sender.state.state) === "1"
     && sender.state.playabilityStatus === "OK";
   const position = sender => Number(sender.state.currentTime ?? sender.state.currentTimeSec);
-  async function waitFor(name, condition, { timeout = 15_000, refresh = [] } = {}) {
+  async function waitFor(name, condition, { timeout = 15_000, refresh = [], query = "getNowPlaying" } = {}) {
     const deadline = Date.now() + timeout;
     let nextRefresh = 0;
     while (Date.now() < deadline) {
@@ -308,7 +313,7 @@ class Sender {
       if (condition()) return;
       if (refresh.length && Date.now() >= nextRefresh) {
         const signal = AbortSignal.timeout(Math.max(1, Math.min(20_000, deadline - Date.now())));
-        await Promise.all(refresh.map(sender => sender.command("getNowPlaying", {}, signal)));
+        await Promise.all(refresh.map(sender => sender.command(query, {}, signal)));
         nextRefresh = Date.now() + 1500;
       }
       await delay(Math.max(0, Math.min(200, deadline - Date.now())));
@@ -340,7 +345,7 @@ class Sender {
     await membership([a], [a], "ExclusiveInitialController");
     checkpoint("A-connected");
     let before, beforeTime;
-    if (mode === "playback") {
+    if (mode !== "connect-only") {
       verify("ExclusiveInitialController", exactMembers(a, [a]));
       await a.command("setPlaylist", { videoId: firstVideo, videoIds: firstVideo + "," + secondVideo, currentIndex: 0, currentTime: 30 });
       startedVideos.add(firstVideo);
@@ -357,6 +362,22 @@ class Sender {
       checkpoint("A-playing-before-B");
       verify("InitialVideoPlaying", before.video === "video-A" && isPlaying(a, firstVideo) && before.position > firstPosition);
       verify("InitialQueueHasTwoVideos", sameQueue(before.queue, ["video-A", "video-B"]));
+      if (mutedMusic) {
+        await a.command("setVolume", { volume: 0, muted: true });
+        // The first volume event can precede the system mixer's acknowledgment.
+        await waitFor("MutedAtZero", () => a.mutedAtZero, { refresh: [a], query: "getVolume" });
+        const mutedPosition = position(a);
+        await waitFor("CurrentSongAdvancesMuted", () => isPlaying(a, firstVideo) && position(a) > mutedPosition + 3,
+          { refresh: [a] });
+        checkpoint("current-song-muted");
+        await a.command("next");
+        // A suspended WebKit pipeline can still emit 'playing' at time zero.
+        await waitFor("NextSongAdvancesMuted", () => isPlaying(a, secondVideo) && position(a) > 3,
+          { timeout: 55_000, refresh: [a] });
+        checkpoint("next-song-muted");
+        verify("OutputStayedMutedAtZero", a.mutedAtZero);
+        return;
+      }
     }
 
     await b.pair();

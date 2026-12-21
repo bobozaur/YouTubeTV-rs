@@ -35,7 +35,11 @@ jobs:
         run: ./scripts/container.sh ${{ matrix.builder }} ./scripts/package.sh ${{ matrix.package }}
       - name: Exercise the desktop runtime without network access
         if: matrix.builder == 'native'
-        run: ./scripts/container.sh desktop-test bash -ec 'tests/native-desktop.sh "$CARGO_TARGET_DIR/release/youtube-tv"'
+        run: |
+          ./scripts/container.sh desktop-test bash -ec '
+            dbus-run-session -- cargo test --locked --release --manifest-path src-tauri/Cargo.toml session_bus_signals_and_acknowledges_pause_without_metadata -- --ignored
+            tests/native-desktop.sh "$CARGO_TARGET_DIR/release/youtube-tv"
+          '
       - uses: actions/upload-artifact@v7
         with:
           name: youtube-tv-${{ matrix.builder }}

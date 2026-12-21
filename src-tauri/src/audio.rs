@@ -345,6 +345,7 @@ pub(crate) fn native_command(program: &str) -> Command {
     command
         .env("LC_ALL", "C")
         .env_remove(APPLICATION_ID_ENV)
+        .env_remove(crate::WEBKIT_INVISIBLE_PLAYBACK)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);

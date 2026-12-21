@@ -10,7 +10,7 @@ use crate::{
     media,
     playback::{
         MediaTrack, PageCommand, PageEvent, PlaybackCoordinator, PlaybackEffects,
-        PlaybackObservation, PlaybackWindowAction,
+        PlaybackObservation, PlaybackStart, PlaybackWindowAction,
     },
     webview,
 };
@@ -21,15 +21,21 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Manager};
-use tokio::sync::{watch, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
 
 struct Status {
     page: &'static str,
     controllers: Option<u32>,
     last_error: Option<String>,
+}
+
+struct PendingPause {
+    id: String,
+    document: u32,
+    result: oneshot::Sender<bool>,
 }
 
 struct Receiver {
@@ -42,6 +48,8 @@ struct Receiver {
     inhibitor: PlaybackInhibitor,
     playback: Mutex<PlaybackCoordinator>,
     pause_timer: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    pending_pause: Mutex<Option<PendingPause>>,
+    playback_starts: mpsc::Sender<PlaybackStart>,
     media: watch::Sender<Option<MediaTrack>>,
     status: Mutex<Status>,
     page: DialPage,
@@ -83,6 +91,7 @@ pub fn run(
             let inhibitor = PlaybackInhibitor::new(move |message| report(&inhibit_log, &message));
             config::set_autostart(&config_home, config.autostart)?;
             let (media, media_input) = watch::channel(None);
+            let (playback_starts, starts) = mpsc::channel(16);
             app.manage(Receiver {
                 config_home,
                 store,
@@ -93,6 +102,8 @@ pub fn run(
                 inhibitor,
                 playback: Mutex::new(PlaybackCoordinator::default()),
                 pause_timer: Mutex::new(None),
+                pending_pause: Mutex::new(None),
+                playback_starts,
                 media,
                 status: Mutex::new(Status {
                     page: "Connecting",
@@ -108,11 +119,20 @@ pub fn run(
             let media_app = handle.clone();
             tauri::async_runtime::spawn(async move {
                 let commands = media_app.clone();
-                if let Err(error) = media::serve(media_input, move |cmd| {
-                    if let Err(error) = send(&commands, &cmd) {
-                        report(&commands, &error);
-                    }
-                })
+                let transport = media_app.clone();
+                if let Err(error) = media::serve(
+                    media_input,
+                    starts,
+                    move |cmd| {
+                        if let Err(error) = send(&commands, &cmd) {
+                            report(&commands, &error);
+                        }
+                    },
+                    move || {
+                        let handle = transport.clone();
+                        async move { confirm_pause(&handle).await }
+                    },
+                )
                 .await
                 {
                     report(&media_app, &format!("Desktop media controls: {error}"));
@@ -196,6 +216,51 @@ fn send_to_document(app: &AppHandle, document: u32, command: &PageCommand) -> Re
     webview::send(&window, document, &command).map_err(|error| error.to_string())
 }
 
+async fn confirm_pause(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<Receiver>();
+    let id = uuid::Uuid::new_v4().to_string();
+    let (result, confirmation) = oneshot::channel();
+    let document = {
+        let mut pending = state.pending_pause.lock().unwrap();
+        if pending.is_some() {
+            return Err("A receiver pause is already pending".into());
+        }
+        let document = state
+            .page
+            .ready_document()
+            .ok_or("The receiver page is unavailable")?;
+        *pending = Some(PendingPause {
+            id: id.clone(),
+            document,
+            result,
+        });
+        document
+    };
+    let result =
+        match send_to_document(app, document, &PageCommand::ConfirmPause { id: id.clone() }) {
+            Ok(()) => tokio::time::timeout(Duration::from_secs(2), confirmation).await,
+            Err(error) => {
+                state
+                    .pending_pause
+                    .lock()
+                    .unwrap()
+                    .take_if(|pending| pending.id == id);
+                return Err(error);
+            }
+        };
+    state
+        .pending_pause
+        .lock()
+        .unwrap()
+        .take_if(|pending| pending.id == id);
+    match result {
+        Ok(Ok(true)) => Ok(()),
+        Ok(Ok(false)) => Err("The receiver page did not pause playback".into()),
+        Ok(Err(_)) => Err("The receiver page changed before confirming pause".into()),
+        Err(_) => Err("The receiver page timed out confirming pause".into()),
+    }
+}
+
 fn volume_feedback(app: &AppHandle, state: &AudioState) {
     if app.get_webview_window("player").is_some() {
         if let Err(error) = send(
@@ -249,8 +314,11 @@ fn ui(app: &AppHandle, f: impl FnOnce(&AppHandle) -> tauri::Result<()> + Send + 
 
 fn apply(app: &AppHandle, effects: PlaybackEffects) {
     let state = app.state::<Receiver>();
-    if effects.on_play {
+    if let Some(start) = effects.on_play {
         eprintln!("[YouTubeTV] Playback confirmed");
+        if let Err(error) = state.playback_starts.try_send(start) {
+            report(app, &format!("Could not publish playback start: {error}"));
+        }
         if let Some(hook) = state.on_play.clone() {
             let handle = app.clone();
             tauri::async_runtime::spawn(async move {
@@ -317,6 +385,7 @@ pub fn on_page_event(app: &AppHandle, raw: Value) {
     match raw["type"].as_str() {
         Some("navigation") => {
             state.page.navigate();
+            state.pending_pause.lock().unwrap().take();
             return;
         }
         Some("navigation-cancelled") => {
@@ -367,8 +436,23 @@ pub fn on_page_event(app: &AppHandle, raw: Value) {
                 }
                 PageEvent::PlayRequested => {
                     eprintln!("[YouTubeTV] Play requested");
-                    let effects = state.playback.lock().unwrap().play_requested();
+                    let effects = state
+                        .playback
+                        .lock()
+                        .unwrap()
+                        .play_requested(Instant::now());
                     apply(app, effects);
+                    return;
+                }
+                PageEvent::PauseResult { id, paused } => {
+                    let mut pending = state.pending_pause.lock().unwrap();
+                    if let Some(request) = pending.take_if(|request| {
+                        request.document == document
+                            && request.id == id
+                            && state.page.ready_document() == Some(document)
+                    }) {
+                        let _ = request.result.send(paused);
+                    }
                     return;
                 }
                 PageEvent::Playback(observation) => {
@@ -432,6 +516,7 @@ pub fn on_page_event(app: &AppHandle, raw: Value) {
     };
     status.controllers = None;
     drop(status);
+    state.pending_pause.lock().unwrap().take();
     state.media.send_replace(None);
     let effects = state.playback.lock().unwrap().stop();
     apply(app, effects);
@@ -489,6 +574,7 @@ fn quit(app: &AppHandle, code: i32) {
         return;
     }
     state.page.offline();
+    state.pending_pause.lock().unwrap().take();
     state.audio.stop();
     if let Some(hook) = &state.on_play {
         hook.stop();

@@ -3,7 +3,8 @@ export type PlaybackPhase = 'idle' | 'playing' | 'paused' | 'buffering' | 'ended
 export type PageEvent =
   | { type: 'ready'; build?: string }
   | { type: 'play-requested' }
-  | { type: 'playback'; phase: PlaybackPhase; intentional?: boolean; hasNext?: boolean }
+  | { type: 'pause-result'; id: string; paused: boolean }
+  | { type: 'playback'; phase: PlaybackPhase; intentional?: boolean; hasNext?: boolean; advertisement?: boolean }
   | { type: 'media'; track: PageMediaTrack | null }
   | { type: 'volume'; percent?: number; delta?: number; muted?: boolean }
   | { type: 'controllers'; count: number; known: boolean }
@@ -14,6 +15,7 @@ export type PageEvent =
 export type PageCommand =
   | { type: 'pair'; id: string; parameters: string; confirmOnly?: boolean }
   | { type: 'play' | 'pause' | 'toggle' | 'next' | 'previous' }
+  | { type: 'confirm-pause'; id: string }
   | { type: 'seek'; seconds: number; videoId: string }
   | { type: 'system-volume'; volume: number; muted: boolean };
 
@@ -41,10 +43,15 @@ export function parsePageEvent(value: unknown): PageEvent | undefined {
       return { type: 'ready', ...(typeof v.build === 'string' && /^[a-zA-Z0-9._-]{1,150}$/.test(v.build)
         ? { build: v.build } : {}) };
     case 'play-requested': return { type: 'play-requested' };
+    case 'pause-result':
+      if (typeof v.id === 'string' && /^[a-f0-9-]{36}$/.test(v.id) && typeof v.paused === 'boolean')
+        return { type: 'pause-result', id: v.id, paused: v.paused };
+      return;
     case 'playback':
       if (!['idle', 'playing', 'paused', 'buffering', 'ended'].some(phase => phase === v.phase)) return;
       return { type: 'playback', phase: v.phase as PlaybackPhase,
         ...(typeof v.intentional === 'boolean' ? { intentional: v.intentional } : {}),
+        ...(v.advertisement === true ? { advertisement: true } : {}),
         ...(typeof v.hasNext === 'boolean' ? { hasNext: v.hasNext } : {}) };
     case 'media': {
       if (v.track === null) return { type: 'media', track: null };
