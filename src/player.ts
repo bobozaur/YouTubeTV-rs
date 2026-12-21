@@ -1,13 +1,9 @@
-import { booleanValue, type SystemVolume } from './lounge';
+import { booleanValue } from './lounge';
 import { type PageCommand, type PageEvent, type PageMediaTrack, type PlaybackPhase } from './protocol';
 
-type Emit = (event: PageEvent) => void;
+export const PLAYER_CONTAINER = 'ytlr-player__player-container';
 
-interface YouTubePlayerElement extends HTMLElement {
-  setVolume?: (percent: number) => void;
-  mute?: () => void;
-  unMute?: () => void;
-}
+type Emit = (event: PageEvent) => void;
 
 function mediaSession(session: MediaSession | undefined) {
   const handlers = new Map<MediaSessionAction, MediaSessionActionHandler>();
@@ -50,7 +46,6 @@ function mediaSession(session: MediaSession | undefined) {
 export class Player {
   private video: HTMLVideoElement | undefined;
   private media;
-  private volume: SystemVolume | undefined;
   private intent: 'play' | 'pause' | undefined;
   private phase: PlaybackPhase = 'idle';
   private active = false;
@@ -75,7 +70,7 @@ export class Player {
   constructor(private page: Window, private emit: Emit) {
     this.media = mediaSession(page.navigator.mediaSession);
     const doc = page.document;
-    for (const event of ['play', 'playing', 'waiting', 'pause', 'ended', 'emptied', 'error', 'volumechange', 'timeupdate']) {
+    for (const event of ['play', 'playing', 'waiting', 'pause', 'ended', 'emptied', 'error', 'timeupdate']) {
       doc.addEventListener(event, this.onMedia, true);
     }
     // Sample the position for MPRIS even when the timeupdate cadence changes.
@@ -164,28 +159,6 @@ export class Player {
     this.finishIfExhausted();
   }
 
-  setSystemVolume(volume: SystemVolume): void {
-    const previous = this.volume;
-    this.volume = volume;
-    const video = this.receiverVideo();
-    if (video?.currentSrc) {
-      // The TV player exposes the volume methods from YouTube's Player API.
-      // Updating its logical controls makes the page publish the change to its
-      // senders. The OS remains the audio attenuator.
-      const player = video.closest<YouTubePlayerElement>('.html5-video-player');
-      try {
-        if (previous?.volume !== volume.volume) player?.setVolume?.(Math.min(100, volume.volume));
-        if (previous?.muted !== volume.muted) {
-          if (volume.muted) player?.mute?.();
-          else player?.unMute?.();
-        }
-      } catch {
-        this.emit({ type: 'diagnostic', code: 'player-volume-feedback-unavailable' });
-      }
-    }
-    this.unity(video);
-  }
-
   finalDisconnect(): void {
     this.playbackBlocked = true;
     this.intent = undefined;
@@ -253,7 +226,7 @@ export class Player {
     const doc = this.page.document;
     // The watch container excludes home-screen previews. The main player also
     // exposes this class when the fixed container ID is absent.
-    const root = doc.getElementById('ytlr-player__player-container');
+    const root = doc.getElementById(PLAYER_CONTAINER);
     return root ? root.querySelectorAll<HTMLVideoElement>('video.html5-main-video')
       : doc.querySelectorAll<HTMLVideoElement>('.html5-video-player video.html5-main-video');
   }
@@ -267,7 +240,6 @@ export class Player {
       this.ending = undefined;
       this.nativeEnd = false;
       this.clearTrack();
-      this.unity(video);
     }
     return video;
   }
@@ -276,9 +248,6 @@ export class Player {
     const video = this.receiverVideo();
     if (!video || event.target !== video) return;
     switch (event.type) {
-      case 'volumechange':
-        this.unity(video);
-        break;
       case 'play':
         if ((this.phase === 'idle' || this.phase === 'paused') && !this.intent
           && this.page.navigator.userActivation?.isActive) this.requestPlay();
@@ -336,12 +305,6 @@ export class Player {
 
   private ad(video: HTMLVideoElement): boolean {
     return video.closest('.ad-showing, .ad-interrupting') !== null;
-  }
-
-  private unity(video: HTMLVideoElement | undefined): void {
-    if (!video) return;
-    if (video.volume !== 1) video.volume = 1;
-    if (video.muted) video.muted = false;
   }
 
   private changeQueue(): void {

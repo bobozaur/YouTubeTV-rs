@@ -1,6 +1,7 @@
-import { controllerIds, observeLounge, volumeIntent, type SystemVolume } from './lounge';
+import { controllerIds, observeLounge, volumeIntent } from './lounge';
 import { Player } from './player';
 import type { PageCommand, PageEvent } from './protocol';
+import { installSystemVolume } from './volume';
 
 interface PageWindow extends Window {
   h5vcc?: unknown;
@@ -14,7 +15,7 @@ const JOIN_INTERVAL_MS = 15_000;
 export function installPageAdapter(page: PageWindow & typeof globalThis): void {
   const emit = (event: PageEvent) => page.postMessage({ channel: 'youtube-tv:page', event }, ORIGIN);
   const player = new Player(page, emit);
-  let volume: SystemVolume | undefined;
+  const volume = installSystemVolume(page, code => emit({ type: 'diagnostic', code }));
   let pending: { id: string; code: string; until: number } | undefined;
   const startup = new URL(page.location.href).searchParams;
   let startupRegistration: { codes: string[]; registered: boolean } | undefined;
@@ -90,7 +91,7 @@ export function installPageAdapter(page: PageWindow & typeof globalThis): void {
       membershipOnChannel = false;
       membership(undefined);
     },
-    volume: () => volume,
+    volume: () => volume.current,
   });
 
   function pair(command: Extract<PageCommand, { type: 'pair' }>): void {
@@ -151,8 +152,7 @@ export function installPageAdapter(page: PageWindow & typeof globalThis): void {
     if (command.type === 'pair') pair(command);
     else if (command.type === 'system-volume') {
       if (Number.isFinite(command.volume) && command.volume >= 0 && typeof command.muted === 'boolean') {
-        volume = command;
-        player.setSystemVolume(volume);
+        volume.update(command);
       }
     } else player.control(command);
   });
@@ -163,7 +163,7 @@ export function installPageAdapter(page: PageWindow & typeof globalThis): void {
     let request: Extract<PageEvent, { type: 'volume' }> | undefined;
     if (event.key === '+' || event.key === '=') request = { type: 'volume', delta: 5 };
     else if (event.key === '-') request = { type: 'volume', delta: -5 };
-    else if (event.key.toLowerCase() === 'm' && volume) request = { type: 'volume', muted: !volume.muted };
+    else if (event.key.toLowerCase() === 'm' && volume.current) request = { type: 'volume', muted: !volume.current.muted };
     if (request) {
       event.preventDefault();
       event.stopImmediatePropagation();

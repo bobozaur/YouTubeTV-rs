@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import type { SystemVolume } from '../src/lounge';
 import { installPageAdapter } from '../src/page';
 import type { PageCommand, PageEvent } from '../src/protocol';
 
@@ -37,18 +38,11 @@ function fixture(build?: string, hasDeepLink = true, search = '') {
   const observations: PageEvent[] = [], navigations: string[] = [], callbacks = new Map<string, () => void>();
   const volume = { volume: 0.3, muted: true };
   const handlers: { [key: string]: Function } = {};
-  const volumeControl: string[] = [];
-  const playerElement = {
-    setVolume(value: number) { volumeControl.push('volume ' + value); },
-    mute() { volumeControl.push('mute'); },
-    unMute() { volumeControl.push('unmute'); },
-  };
   const video = {
     ...volume, currentSrc: 'blob:content', paused: true, ended: false, seeking: false, readyState: 4, ad: false,
     currentTime: 12, duration: 70, playbackRate: 1,
     seekable: { length: 1, start: () => 0, end: () => 70 },
-    closest: (selector: string) => selector === '.html5-video-player' ? playerElement
-      : selector.includes('.ad-showing') && video.ad ? {} : null,
+    closest: (selector: string) => selector.includes('.ad-showing') && video.ad ? {} : null,
     pause() { this.paused = true; },
     async play() { this.paused = false; },
   };
@@ -116,7 +110,11 @@ function fixture(build?: string, hasDeepLink = true, search = '') {
     };
   };
   return {
-    command, deepLinks, navigations, observations, video, session, channel, volumeControl,
+    command, deepLinks, navigations, observations, video, session, channel,
+    loadPlayerScript(instances: object) {
+      Object.assign(page, { yt: { player: { instances } } });
+      handlers.load?.({ target: { tagName: 'SCRIPT' } });
+    },
     sample: () => callbacks.get('sample')?.(),
     fire: (type: string) => handlers[type]?.({ target: video, type }),
     pendingTimers: () => { for (const callback of timers.splice(0)) callback(); },
@@ -258,24 +256,122 @@ test('a media transition with a known next item stays active when the wire clear
   assert.equal(f.events('playback').at(-1)?.hasNext, false);
 });
 
-test('volume intents and acknowledged system feedback use the Lounge channel while playback stays at unity', () => {
+function playerApi() {
+  const state = { volume: 31, muted: true };
+  const changes: SystemVolume[] = [];
+  const events = new Map<string, Set<(value: SystemVolume) => void>>();
+  function fire(name: string) {
+    if (name === 'onVolumeChange') changes.push({ ...state });
+    events.get(name)?.forEach(listener => listener({ ...state }));
+  }
+  const api = {
+    getVolume: () => state.volume,
+    isMuted: () => state.muted,
+    setVolume(volume: number) { state.volume = volume; fire('onVolumeChange'); },
+    mute() { state.muted = true; fire('onVolumeChange'); },
+    unMute() { state.muted = false; fire('onVolumeChange'); },
+    addEventListener(name: string, listener: (value: SystemVolume) => void) {
+      if (!events.has(name)) events.set(name, new Set());
+      events.get(name)!.add(listener);
+    },
+    removeEventListener(name: string, listener: (value: SystemVolume) => void) {
+      events.get(name)?.delete(listener);
+    },
+  };
+  return { api, state, changes, fire };
+}
+
+test('cast volume controls only the mixer and preserves YouTube’s per-video normalization', () => {
   const f = fixture(), wire = f.channel();
-  f.withoutRoot();
-  f.fire('volumechange');
-  assert.equal(f.video.volume, 1);
-  assert.equal(f.video.muted, false);
+  const player = playerApi();
+  const instances = { createFromWebPlayerContextConfig: (_id: string) => player.api };
+  f.loadPlayerScript(instances);
+  const app = instances.createFromWebPlayerContextConfig('ytlr-player__player-container');
+  const feedback: SystemVolume[] = [];
+  const report = (volume: SystemVolume) => feedback.push(volume);
+  app.addEventListener('onReady', () => app.addEventListener('onVolumeChange', report));
   f.command({ type: 'system-volume', volume: 28, muted: true });
-  assert.deepEqual(f.volumeControl, ['volume 28', 'mute']);
+  player.fire('onReady');
+  assert.deepEqual(player.state, { volume: 100, muted: false });
+  player.changes.length = 0;
+  assert.deepEqual(feedback, [{ volume: 28, muted: true }]);
+  assert.equal(f.video.volume, 0.3);
+  assert.equal(f.video.muted, true);
+
+  f.video.paused = f.video.muted = false;
+  f.fire('playing');
   f.video.volume = 0.15;
   f.fire('volumechange');
-  assert.equal(f.video.volume, 1);
+  f.sample();
   assert.deepEqual(f.events('volume'), []);
+  wire.receive('setVolume', { volume: '5', muted: 'false' });
+  app.setVolume(5);
+  app.unMute();
   wire.receive('setVolume', { delta: '-5' });
-  assert.deepEqual(f.events('volume'), [{ type: 'volume', delta: -5 }]);
+  app.mute();
+  assert.deepEqual(f.events('volume'), [
+    { type: 'volume', percent: 5, muted: false }, { type: 'volume', delta: -5 },
+  ]);
+  assert.deepEqual(player.state, { volume: 100, muted: false });
+  assert.equal(feedback.length, 1);
   const body = wire.report('onVolumeChanged', { volume: '100', muted: 'false' });
   assert.equal(body.get('req0_volume'), '28');
   assert.equal(body.get('req0_muted'), 'true');
   assert.equal(body.get('ofs'), '7');
+
+  f.command({ type: 'system-volume', volume: 5, muted: false });
+  f.command({ type: 'system-volume', volume: 5, muted: false });
+  f.command({ type: 'system-volume', volume: 0, muted: true });
+  assert.deepEqual(player.changes, []);
+  player.api.setVolume(40);
+  player.api.mute();
+  assert.deepEqual(player.state, { volume: 100, muted: false });
+  assert.deepEqual(feedback.slice(1), [{ volume: 5, muted: false }, { volume: 0, muted: true }]);
+  assert.equal(f.video.volume, 0.15);
+  assert.equal(f.video.muted, false);
+  app.removeEventListener('onVolumeChange', report);
+  f.command({ type: 'system-volume', volume: 50, muted: false });
+  assert.equal(feedback.length, 3);
+});
+
+test('only the active main player receives system volume feedback', () => {
+  const f = fixture();
+  const preview = playerApi(), first = playerApi(), next = playerApi();
+  const instances = { createFromWebPlayerContextConfig: (_target: { id: string }, player: typeof first) => player.api };
+  f.loadPlayerScript(instances);
+  f.loadPlayerScript(instances);
+  assert.equal(instances.createFromWebPlayerContextConfig({ id: 'preview' }, preview), preview.api);
+  const container = { id: 'ytlr-player__player-container' };
+  const previous: SystemVolume[] = [], active: SystemVolume[] = [];
+  instances.createFromWebPlayerContextConfig(container, first).addEventListener('onVolumeChange', v => previous.push(v));
+  f.command({ type: 'system-volume', volume: 140, muted: false });
+  instances.createFromWebPlayerContextConfig(container, next).addEventListener('onVolumeChange', v => active.push(v));
+  f.command({ type: 'system-volume', volume: 37, muted: false });
+  assert.deepEqual(previous, [{ volume: 100, muted: false }]);
+  assert.deepEqual(active, [...previous, { volume: 37, muted: false }]);
+});
+
+test('a failed TV app volume listener cannot block other listeners or expose its error', () => {
+  const f = fixture();
+  const instances = { createFromWebPlayerContextConfig: (_id: string) => playerApi().api };
+  f.loadPlayerScript(instances);
+  const app = instances.createFromWebPlayerContextConfig('ytlr-player__player-container');
+  const feedback: SystemVolume[] = [];
+  app.addEventListener('onVolumeChange', () => { throw new Error('page details'); });
+  app.addEventListener('onVolumeChange', value => feedback.push(value));
+  f.command({ type: 'system-volume', volume: 25, muted: true });
+  assert.deepEqual(feedback, [{ volume: 25, muted: true }]);
+  assert.deepEqual(f.events('diagnostic'), [{ type: 'diagnostic', code: 'player-volume-feedback-unavailable' }]);
+});
+
+test('a different player layout never causes raw media gain or mute to be overwritten', () => {
+  const f = fixture();
+  f.withoutRoot();
+  f.command({ type: 'system-volume', volume: 5, muted: false });
+  f.fire('volumechange');
+  f.sample();
+  assert.equal(f.video.volume, 0.3);
+  assert.equal(f.video.muted, true);
 });
 
 test('desktop actions use site Media Session handlers and seek only on the current track', () => {

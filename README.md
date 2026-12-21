@@ -9,7 +9,7 @@ The receiver runs YouTube’s TV web application, which manages sign-in, playbac
 - YouTubeTV starts hidden in the tray. **Start hidden in the tray when I log in** and **Show on playback** are both on by default. Launching it again keeps the current window visibility.
 - Play opens the player fullscreen and requests focus. Turning off Show on playback keeps a hidden player hidden. The player’s Close button hides the window in the tray and keeps the cast running. Pause hides the window. When the last phone leaves, the receiver pauses and hides the player. Tray Quit exits the receiver.
 - Joining a cast keeps the current video, position and queue. Playback continues when one phone leaves and another remains connected.
-- Choose your audio output in Linux Sound settings. Phone and receiver volume and mute controls change system volume and mute.
+- Choose your audio output in Linux Sound settings. Phone and receiver controls adjust the system volume and mute. The YouTube player stays at 100%, allowing YouTube to normalize loudness when available.
 - Starting or resuming content emits a desktop playback signal and runs the optional machine command. Pairing alone leaves the TV asleep. The command can wake a display or perform another local action. Playback continues if the command fails.
 - Pause and the end of the queue hide the player and release the playback sleep locks. Queued next items, autoplay, loop playback, ads and buffering keep the playback session active.
 - Each desktop user has independent receiver settings and browser state.
@@ -59,7 +59,9 @@ DIAL handles LAN discovery and launch. The receiver uses Cobalt’s documented d
 
 HTML media events tell the receiver when video is playing. Media Session supplies desktop track details and controls. YouTube’s private Lounge protocol reports phone actions, connected phones and whether the queue will continue. If a phone briefly loses Wi-Fi or YouTube sends only part of the controller list, the receiver keeps the cast going. Once YouTube confirms the last phone has left, the receiver pauses and hides the player. The sleep lock stays on through a queued next item or an ad. [HTML media events](https://html.spec.whatwg.org/multipage/media.html#mediaevents) · [Media Session](https://www.w3.org/TR/mediasession/)
 
-Ordinary changes to YouTube’s asset URLs or generated JavaScript names require no receiver update. Google can change its TV launch or Lounge interfaces independently. Logs identify a failed registration or unavailable deep-link callback without including pairing codes. Browser playback and desktop controls continue when a new pairing fails.
+The TV app receives system volume changes through its Player API `onVolumeChange` subscription. The receiver intercepts the main player’s `createFromWebPlayerContextConfig` call so phone commands apply only once, at the system mixer. YouTube retains control of the underlying media element’s volume and mute.
+
+Ordinary changes to YouTube’s asset URLs or generated JavaScript names require no receiver update. Google can change its TV launch, Player or Lounge interfaces independently. Logs identify a failed registration or unavailable deep-link callback without including pairing codes. Browser playback and desktop controls continue when a new pairing fails.
 
 See [third-party notices](THIRD_PARTY_NOTICES.md) for attribution and licensing.
 
