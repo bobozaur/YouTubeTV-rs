@@ -22,11 +22,12 @@ interface PlayerWindow extends Window {
 }
 
 // The TV app uses the same Player API for cast commands and volume feedback.
-// Give it mixer notifications without passing those commands on to the decoder.
+// Apply each cast command to the mixer once, then follow the confirmed level.
 // YouTube applies its own loudness correction below this API, on the media element.
 export function installSystemVolume(page: PlayerWindow, diagnostic: (code: string) => void) {
   let current: SystemVolume | undefined;
   let listeners = new Set<VolumeListener>();
+  let syncPlayer: (() => void) | undefined;
 
   function notify(listener: VolumeListener) {
     if (!current) return;
@@ -39,11 +40,14 @@ export function installSystemVolume(page: PlayerWindow, diagnostic: (code: strin
 
   function connect(player: PlayerApi): PlayerApi {
     const subscriptions = new Set<VolumeListener>();
-    function fullVolume() {
-      if (listeners !== subscriptions) return;
+    let ready = false;
+    function sync() {
+      if (!ready || listeners !== subscriptions || !current) return;
       try {
-        if (player.getVolume() !== 100) player.setVolume(100);
-        if (player.isMuted()) player.unMute();
+        const level = Math.round(current.volume);
+        if (Math.round(player.getVolume()) !== level) player.setVolume(level);
+        // The mixer owns mute. Set the first nonzero level before unmuting.
+        if (level > 0 && player.isMuted()) player.unMute();
       } catch {
         diagnostic('player-volume-unavailable');
       }
@@ -63,8 +67,12 @@ export function installSystemVolume(page: PlayerWindow, diagnostic: (code: strin
       subscriptions.delete(listener);
     };
     listeners = subscriptions;
-    player.addEventListener('onReady', fullVolume);
-    player.addEventListener('onVolumeChange', fullVolume);
+    syncPlayer = sync;
+    player.addEventListener('onReady', () => {
+      ready = true;
+      sync();
+    });
+    player.addEventListener('onVolumeChange', sync);
     return api;
   }
 
@@ -97,6 +105,7 @@ export function installSystemVolume(page: PlayerWindow, diagnostic: (code: strin
       const level = Math.min(100, volume);
       if (current?.volume === level && current.muted === muted) return;
       current = { volume: level, muted };
+      syncPlayer?.();
       listeners.forEach(notify);
     },
   };

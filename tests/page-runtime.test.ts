@@ -281,7 +281,7 @@ function playerApi() {
   return { api, state, changes, fire };
 }
 
-test('cast volume controls only the mixer and preserves YouTube’s per-video normalization', () => {
+test('cast volume follows the confirmed mixer level and preserves YouTube’s per-video normalization', () => {
   const f = fixture(), wire = f.channel();
   const player = playerApi();
   const instances = { createFromWebPlayerContextConfig: (_id: string) => player.api };
@@ -292,7 +292,7 @@ test('cast volume controls only the mixer and preserves YouTube’s per-video no
   app.addEventListener('onReady', () => app.addEventListener('onVolumeChange', report));
   f.command({ type: 'system-volume', volume: 28, muted: true });
   player.fire('onReady');
-  assert.deepEqual(player.state, { volume: 100, muted: false });
+  assert.deepEqual(player.state, { volume: 28, muted: false });
   player.changes.length = 0;
   assert.deepEqual(feedback, [{ volume: 28, muted: true }]);
   assert.equal(f.video.volume, 0.3);
@@ -312,7 +312,7 @@ test('cast volume controls only the mixer and preserves YouTube’s per-video no
   assert.deepEqual(f.events('volume'), [
     { type: 'volume', percent: 5, muted: false }, { type: 'volume', delta: -5 },
   ]);
-  assert.deepEqual(player.state, { volume: 100, muted: false });
+  assert.deepEqual(player.state, { volume: 28, muted: false });
   assert.equal(feedback.length, 1);
   const body = wire.report('onVolumeChanged', { volume: '100', muted: 'false' });
   assert.equal(body.get('req0_volume'), '28');
@@ -321,17 +321,38 @@ test('cast volume controls only the mixer and preserves YouTube’s per-video no
 
   f.command({ type: 'system-volume', volume: 5, muted: false });
   f.command({ type: 'system-volume', volume: 5, muted: false });
-  f.command({ type: 'system-volume', volume: 0, muted: true });
-  assert.deepEqual(player.changes, []);
-  player.api.setVolume(40);
+  assert.deepEqual(player.changes, [{ volume: 5, muted: false }]);
+  player.api.setVolume(100);
   player.api.mute();
-  assert.deepEqual(player.state, { volume: 100, muted: false });
+  assert.deepEqual(player.state, { volume: 5, muted: false });
+  f.command({ type: 'system-volume', volume: 0, muted: true });
+  assert.equal(player.state.volume, 0);
   assert.deepEqual(feedback.slice(1), [{ volume: 5, muted: false }, { volume: 0, muted: true }]);
   assert.equal(f.video.volume, 0.15);
   assert.equal(f.video.muted, false);
   app.removeEventListener('onVolumeChange', report);
   f.command({ type: 'system-volume', volume: 50, muted: false });
   assert.equal(feedback.length, 3);
+});
+
+test('the first phone step from zero sets the player level before unmuting', () => {
+  const f = fixture(), wire = f.channel(), player = playerApi();
+  const instances = { createFromWebPlayerContextConfig: (_id: string) => player.api };
+  f.loadPlayerScript(instances);
+  const app = instances.createFromWebPlayerContextConfig('ytlr-player__player-container');
+  f.command({ type: 'system-volume', volume: 0, muted: true });
+  assert.equal(player.changes.length, 0);
+  player.fire('onReady');
+  assert.deepEqual(player.state, { volume: 0, muted: true });
+  wire.receive('setVolume', { delta: '5' });
+  app.setVolume(5);
+  app.unMute();
+  assert.deepEqual(player.state, { volume: 0, muted: true });
+  f.command({ type: 'system-volume', volume: 5, muted: false });
+  assert.deepEqual(player.changes, [
+    { volume: 0, muted: true }, { volume: 5, muted: true }, { volume: 5, muted: false },
+  ]);
+  assert.deepEqual(f.events('volume'), [{ type: 'volume', delta: 5 }]);
 });
 
 test('only the active main player receives system volume feedback', () => {
@@ -344,11 +365,18 @@ test('only the active main player receives system volume feedback', () => {
   const container = { id: 'ytlr-player__player-container' };
   const previous: SystemVolume[] = [], active: SystemVolume[] = [];
   instances.createFromWebPlayerContextConfig(container, first).addEventListener('onVolumeChange', v => previous.push(v));
+  first.fire('onReady');
+  assert.deepEqual(first.changes, []);
   f.command({ type: 'system-volume', volume: 140, muted: false });
+  assert.equal(first.state.volume, 100);
   instances.createFromWebPlayerContextConfig(container, next).addEventListener('onVolumeChange', v => active.push(v));
-  f.command({ type: 'system-volume', volume: 37, muted: false });
+  f.command({ type: 'system-volume', volume: 36.8, muted: false });
+  first.fire('onReady');
+  next.fire('onReady');
+  assert.equal(first.state.volume, 100);
+  assert.equal(next.state.volume, 37);
   assert.deepEqual(previous, [{ volume: 100, muted: false }]);
-  assert.deepEqual(active, [...previous, { volume: 37, muted: false }]);
+  assert.deepEqual(active, [...previous, { volume: 36.8, muted: false }]);
 });
 
 test('a failed TV app volume listener cannot block other listeners or expose its error', () => {
