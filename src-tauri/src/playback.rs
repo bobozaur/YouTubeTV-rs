@@ -118,13 +118,7 @@ pub(crate) struct PlaybackObservation {
 pub(crate) struct PlaybackEffects {
     pub(crate) playing: Option<bool>,
     pub(crate) window: Option<PlaybackWindowAction>,
-    pub(crate) on_play: Option<PlaybackStart>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PlaybackStart {
-    pub(crate) at: Instant,
-    pub(crate) intentional: bool,
+    pub(crate) on_play: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,7 +134,7 @@ pub(crate) struct PlaybackCoordinator {
     allow_show: bool,
     final_session: bool,
     pending_stop: Option<Instant>,
-    play_requested: Option<Instant>,
+    play_requested: bool,
     content_active: bool,
     observed_stop: bool,
 }
@@ -158,12 +152,12 @@ impl PlaybackCoordinator {
         self.pending_stop
     }
 
-    pub(crate) fn play_requested(&mut self, now: Instant) -> PlaybackEffects {
+    pub(crate) fn play_requested(&mut self) -> PlaybackEffects {
         // Present accepted Play while WebKit is still preparing the media. A final
         // departure stays guarded until the renderer confirms deliberate playback.
         self.allow_show = true;
         self.pending_stop = None;
-        self.play_requested = Some(now);
+        self.play_requested = true;
         PlaybackEffects {
             window: Some(PlaybackWindowAction::Show),
             ..PlaybackEffects::default()
@@ -190,20 +184,13 @@ impl PlaybackCoordinator {
             Playing => {
                 let was_inhibited = self.inhibited;
                 let on_play = if observation.advertisement {
-                    None
+                    false
                 } else {
                     let new_content = !std::mem::replace(&mut self.content_active, true);
-                    let request = self
-                        .play_requested
-                        .take()
-                        .filter(|_| observation.intentional);
+                    let request =
+                        std::mem::take(&mut self.play_requested) && observation.intentional;
                     // A new document can report playback inherited from a previous connection.
-                    (request.is_some() || (new_content && self.observed_stop)).then_some(
-                        PlaybackStart {
-                            at: request.unwrap_or(now),
-                            intentional: request.is_some(),
-                        },
-                    )
+                    request || (new_content && self.observed_stop)
                 };
                 PlaybackEffects {
                     playing: self.set_inhibited(true),
@@ -237,7 +224,7 @@ impl PlaybackCoordinator {
 
     pub(crate) fn final_disconnect(&mut self) -> PlaybackEffects {
         self.pending_stop = None;
-        self.play_requested = None;
+        self.play_requested = false;
         self.content_active = false;
         self.observed_stop = false;
         PlaybackEffects {
@@ -250,7 +237,7 @@ impl PlaybackCoordinator {
 
     pub(crate) fn stop(&mut self) -> PlaybackEffects {
         self.pending_stop = None;
-        self.play_requested = None;
+        self.play_requested = false;
         self.content_active = false;
         self.observed_stop = false;
         PlaybackEffects {
@@ -260,7 +247,7 @@ impl PlaybackCoordinator {
     }
 
     fn finish_pause(&mut self) -> PlaybackEffects {
-        self.play_requested = None;
+        self.play_requested = false;
         self.content_active = false;
         self.observed_stop = true;
         PlaybackEffects {
@@ -355,19 +342,16 @@ mod tests {
             player.observe(report(Playing, false), now),
             PlaybackEffects {
                 playing: Some(true),
-                on_play: None,
+                on_play: false,
                 window: None
             },
         );
-        assert_eq!(player.play_requested(now).window, Some(Show));
+        assert_eq!(player.play_requested().window, Some(Show));
         assert_eq!(
             player.observe(report(Playing, true), now),
             PlaybackEffects {
                 playing: None,
-                on_play: Some(PlaybackStart {
-                    at: now,
-                    intentional: true
-                }),
+                on_play: true,
                 window: None
             },
         );
@@ -389,7 +373,7 @@ mod tests {
     }
 
     #[test]
-    fn activation_waits_for_content_and_keeps_the_accepted_play_time() {
+    fn hook_waits_for_content_and_runs_once_per_start_or_resume() {
         let now = Instant::now();
         let later = now + Duration::from_secs(8);
         let mut player = PlaybackCoordinator::default();
@@ -398,43 +382,25 @@ mod tests {
             ..report(Playing, false)
         };
 
-        assert_eq!(player.play_requested(now).window, Some(Show));
-        assert_eq!(player.observe(report(Buffering, false), now).on_play, None);
-        assert_eq!(player.observe(ad, now).on_play, None);
-        assert_eq!(
-            player.observe(report(Playing, true), later).on_play,
-            Some(PlaybackStart {
-                at: now,
-                intentional: true
-            })
-        );
-        assert_eq!(player.observe(ad, later).on_play, None);
-        assert_eq!(player.observe(report(Playing, false), later).on_play, None);
-        assert_eq!(player.observe(report(Ended, false), later).on_play, None);
-        assert_eq!(player.observe(report(Playing, false), later).on_play, None);
-        assert_eq!(player.play_requested(later).window, Some(Show));
-        assert_eq!(
-            player.observe(report(Playing, true), later).on_play,
-            Some(PlaybackStart {
-                at: later,
-                intentional: true
-            })
-        );
+        assert_eq!(player.play_requested().window, Some(Show));
+        assert!(!player.observe(report(Buffering, false), now).on_play);
+        assert!(!player.observe(ad, now).on_play);
+        assert!(player.observe(report(Playing, true), later).on_play);
+        assert!(!player.observe(ad, later).on_play);
+        assert!(!player.observe(report(Playing, false), later).on_play);
+        assert!(!player.observe(report(Ended, false), later).on_play);
+        assert!(!player.observe(report(Playing, false), later).on_play);
+        assert_eq!(player.play_requested().window, Some(Show));
+        assert!(player.observe(report(Playing, true), later).on_play);
 
         assert_eq!(
             player.observe(report(Paused, true), later).window,
             Some(Hide)
         );
-        assert_eq!(
-            player.observe(report(Playing, false), later).on_play,
-            Some(PlaybackStart {
-                at: later,
-                intentional: false
-            })
-        );
-        assert_eq!(player.play_requested(later).window, Some(Show));
+        assert!(player.observe(report(Playing, false), later).on_play);
+        assert_eq!(player.play_requested().window, Some(Show));
         assert_eq!(player.stop().playing, Some(false));
-        assert_eq!(player.observe(report(Playing, true), later).on_play, None);
+        assert!(!player.observe(report(Playing, true), later).on_play);
     }
 
     #[test]
@@ -466,7 +432,7 @@ mod tests {
             PlaybackEffects {
                 playing: Some(false),
                 window: Some(Hide),
-                on_play: None
+                on_play: false
             },
         );
         assert_eq!(player.tick(later(401)), PlaybackEffects::default());
@@ -485,7 +451,7 @@ mod tests {
             window: Some(Show),
             ..PlaybackEffects::default()
         };
-        assert_eq!(player.play_requested(now), presentation);
+        assert_eq!(player.play_requested(), presentation);
         assert_eq!(player.deadline(), None);
         assert_eq!(
             player.tick(now + Duration::from_secs(1)),
@@ -493,7 +459,7 @@ mod tests {
         );
 
         assert_eq!(player.final_disconnect().window, Some(Hide));
-        assert_eq!(player.play_requested(now), presentation);
+        assert_eq!(player.play_requested(), presentation);
         assert_eq!(
             player.observe(report(Idle, false), now),
             PlaybackEffects::default()
@@ -504,7 +470,7 @@ mod tests {
         );
         let started = player.observe(report(Playing, true), now);
         assert_eq!(started.playing, Some(true));
-        assert!(started.on_play.is_some());
+        assert!(started.on_play);
     }
 
     #[test]
@@ -536,7 +502,7 @@ mod tests {
             PlaybackEffects {
                 playing: Some(false),
                 window: Some(Hide),
-                on_play: None
+                on_play: false
             },
         );
     }
@@ -558,7 +524,7 @@ mod tests {
             PlaybackEffects {
                 playing: Some(false),
                 window: Some(Hide),
-                on_play: None
+                on_play: false
             },
         );
         assert_eq!(player.deadline(), None);
@@ -570,9 +536,9 @@ mod tests {
             );
         }
         assert_eq!(player.final_disconnect(), PlaybackEffects::default());
-        assert_eq!(player.play_requested(now).window, Some(Show));
+        assert_eq!(player.play_requested().window, Some(Show));
         let restarted = player.observe(report(Playing, true), now);
-        assert!(restarted.on_play.is_some());
+        assert!(restarted.on_play);
         assert_eq!(restarted.playing, Some(true));
         assert_eq!(restarted.window, None);
         assert_eq!(player.stop().playing, Some(false));

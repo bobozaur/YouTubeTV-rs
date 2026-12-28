@@ -10,7 +10,7 @@ use crate::{
     media,
     playback::{
         MediaTrack, PageCommand, PageEvent, PlaybackCoordinator, PlaybackEffects,
-        PlaybackObservation, PlaybackStart, PlaybackWindowAction,
+        PlaybackObservation, PlaybackWindowAction,
     },
     webview,
 };
@@ -24,7 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Manager};
-use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
+use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
 
 struct Status {
     page: &'static str,
@@ -49,7 +49,6 @@ struct Receiver {
     playback: Mutex<PlaybackCoordinator>,
     pause_timer: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     pending_pause: Mutex<Option<PendingPause>>,
-    playback_starts: mpsc::Sender<PlaybackStart>,
     media: watch::Sender<Option<MediaTrack>>,
     status: Mutex<Status>,
     page: DialPage,
@@ -91,7 +90,6 @@ pub fn run(
             let inhibitor = PlaybackInhibitor::new(move |message| report(&inhibit_log, &message));
             config::set_autostart(&config_home, config.autostart)?;
             let (media, media_input) = watch::channel(None);
-            let (playback_starts, starts) = mpsc::channel(16);
             app.manage(Receiver {
                 config_home,
                 store,
@@ -103,7 +101,6 @@ pub fn run(
                 playback: Mutex::new(PlaybackCoordinator::default()),
                 pause_timer: Mutex::new(None),
                 pending_pause: Mutex::new(None),
-                playback_starts,
                 media,
                 status: Mutex::new(Status {
                     page: "Connecting",
@@ -122,7 +119,6 @@ pub fn run(
                 let transport = media_app.clone();
                 if let Err(error) = media::serve(
                     media_input,
-                    starts,
                     move |cmd| {
                         if let Err(error) = send(&commands, &cmd) {
                             report(&commands, &error);
@@ -314,11 +310,8 @@ fn ui(app: &AppHandle, f: impl FnOnce(&AppHandle) -> tauri::Result<()> + Send + 
 
 fn apply(app: &AppHandle, effects: PlaybackEffects) {
     let state = app.state::<Receiver>();
-    if let Some(start) = effects.on_play {
+    if effects.on_play {
         eprintln!("[YouTubeTV] Playback confirmed");
-        if let Err(error) = state.playback_starts.try_send(start) {
-            report(app, &format!("Could not publish playback start: {error}"));
-        }
         if let Some(hook) = state.on_play.clone() {
             let handle = app.clone();
             tauri::async_runtime::spawn(async move {
@@ -436,11 +429,7 @@ pub fn on_page_event(app: &AppHandle, raw: Value) {
                 }
                 PageEvent::PlayRequested => {
                     eprintln!("[YouTubeTV] Play requested");
-                    let effects = state
-                        .playback
-                        .lock()
-                        .unwrap()
-                        .play_requested(Instant::now());
+                    let effects = state.playback.lock().unwrap().play_requested();
                     apply(app, effects);
                     return;
                 }

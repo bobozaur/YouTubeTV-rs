@@ -200,9 +200,7 @@ def exercise_receiver(binary, directory, env, windows):
             interfaces = await_value(desktop_interfaces, "receiver session D-Bus interfaces")
             player = interfaces.find("interface[@name='org.mpris.MediaPlayer2.Player']")
             assert player.find("method[@name='Pause']") is not None
-            playback = interfaces.find("interface[@name='io.github.bobozaur.YouTubeTV.Playback']")
-            signal = playback.find("signal[@name='PlaybackStarted']")
-            assert [argument.attrib["type"] for argument in signal.findall("arg")] == ["b", "t"]
+            assert interfaces.find("interface[@name='io.github.bobozaur.YouTubeTV.Playback']") is None
             assert not control_socket.exists()
             cli(binary, env)
             hidden(windows)

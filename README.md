@@ -10,7 +10,7 @@ The receiver runs YouTube’s TV web application, which manages sign-in, playbac
 - Play opens the player fullscreen and requests focus. Turning off Show on playback keeps a hidden player hidden. The player’s Close button hides the window in the tray and keeps the cast running. Pause hides the window. When the last phone leaves, the receiver pauses and hides the player. Tray Quit exits the receiver.
 - Joining a cast keeps the current video, position and queue. Playback continues when one phone leaves and another remains connected.
 - Choose your audio output in Linux Sound settings. Phone and receiver controls adjust the system volume and mute. The YouTube player follows the system volume on every output. YouTube can still normalize loudness per video.
-- Starting or resuming content emits a desktop playback signal and runs the optional machine command. Pairing alone leaves the TV asleep. The command can wake a display or perform another local action. Playback continues if the command fails.
+- Starting or resuming content runs the optional `onPlay` command. Pairing alone leaves the TV asleep. The command can wake a display or perform another local action. Playback continues if the command fails.
 - Pause and the end of the queue hide the player and release the playback sleep locks. Queued next items, autoplay, loop playback, ads and buffering keep the playback session active.
 - Each desktop user has independent receiver settings and browser state.
 
@@ -26,7 +26,7 @@ Settings and receiver identity live in `$XDG_CONFIG_HOME/YouTubeTV/settings.json
 
 Phones see the receiver as `YouTubeTV on <hostname>`. The OS chooses the network route and an available TCP port. LAN discovery uses DIAL/SSDP on UDP 1900. Phones need multicast access and access to the TCP port advertised by the receiver. DIAL accepts native `package:` senders and HTTPS YouTube origins.
 
-Use the [playback integration](integrations/hooks.md) if playback needs to wake a sleeping display. An existing desktop controller can subscribe on the session D-Bus, or you can configure a machine hook in `settings.json` while the app is closed. Existing hooks and wake settings remain supported. Desktop idle automation stays independent. During playback, including hidden playback, the receiver holds a logind idle lock and adds a sleep lock where permitted.
+To wake a sleeping display, configure the [playback hook](integrations/hooks.md) in `settings.json` while the app is closed. Desktop idle automation stays independent. During playback, including hidden playback, the receiver holds a logind idle lock and adds a sleep lock where permitted.
 
 ## Controls
 

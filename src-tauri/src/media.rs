@@ -6,15 +6,14 @@ use std::{
     time::Instant,
 };
 
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use zbus::{
     connection::Builder,
     fdo,
-    object_server::SignalEmitter,
     zvariant::{ObjectPath, OwnedObjectPath, Value},
 };
 
-use crate::playback::{MediaPlayback, MediaTrack, PageCommand, PlaybackStart};
+use crate::playback::{MediaPlayback, MediaTrack, PageCommand};
 
 const PATH: &str = "/org/mpris/MediaPlayer2";
 const NAME: &str = "org.mpris.MediaPlayer2.youtube_tv";
@@ -23,7 +22,6 @@ const MICROSECONDS: f64 = 1_000_000.0;
 
 pub(crate) async fn serve<F>(
     mut updates: watch::Receiver<Option<MediaTrack>>,
-    mut starts: mpsc::Receiver<PlaybackStart>,
     send: impl Fn(PageCommand) + Send + Sync + 'static,
     pause: impl Fn() -> F + Send + Sync + 'static,
 ) -> zbus::Result<()>
@@ -40,29 +38,11 @@ where
     let connection = Builder::session()?
         .serve_at(PATH, Root)?
         .serve_at(PATH, player.clone())?
-        .serve_at(PATH, Playback)?
         .name(NAME)?
         .build()
         .await?;
 
-    let playback = connection
-        .object_server()
-        .interface::<_, Playback>(PATH)
-        .await?;
-    loop {
-        tokio::select! {
-            start = starts.recv() => {
-                let Some(start) = start else { break };
-                // GLib's Linux clock shares CLOCK_MONOTONIC with session consumers.
-                let now = gtk::glib::monotonic_time() as u64;
-                let elapsed = u64::try_from(start.at.elapsed().as_micros()).unwrap_or(u64::MAX);
-                Playback::playback_started(playback.signal_emitter(), start.intentional, now.saturating_sub(elapsed)).await?;
-                continue;
-            }
-            changed = updates.changed() => {
-                if changed.is_err() { break; }
-            }
-        }
+    while updates.changed().await.is_ok() {
         let next = MediaState::new(updates.borrow_and_update().clone());
         let (properties, seeked) = {
             let mut state = player.state();
@@ -88,18 +68,6 @@ where
         }
     }
     Ok(())
-}
-
-struct Playback;
-
-#[zbus::interface(name = "io.github.bobozaur.YouTubeTV.Playback")]
-impl Playback {
-    #[zbus(signal)]
-    async fn playback_started(
-        emitter: &SignalEmitter<'_>,
-        intentional: bool,
-        monotonic_usec: u64,
-    ) -> zbus::Result<()>;
 }
 
 struct Root;
@@ -488,7 +456,7 @@ mod tests {
     use super::*;
     use crate::playback::MediaPosition;
     use std::time::Duration;
-    use tokio::sync::oneshot;
+    use tokio::sync::{mpsc, oneshot};
     use zbus::{export::futures_core::Stream, Connection, Proxy};
 
     async fn next_message<S: Stream + Unpin>(stream: &mut S) -> S::Item {
@@ -503,19 +471,17 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "run under dbus-run-session"]
-    async fn session_bus_signals_and_acknowledges_pause_without_metadata() {
+    async fn session_bus_acknowledges_pause_without_metadata() {
         let client = Connection::session().await.unwrap();
         let bus = fdo::DBusProxy::new(&client).await.unwrap();
         let mut acquired = bus
             .receive_name_owner_changed_with_args(&[(0, NAME)])
             .await
             .unwrap();
-        let (_updates, input) = watch::channel(None);
-        let (starts, events) = mpsc::channel(1);
+        let (updates, input) = watch::channel(None);
         let (pauses, mut requests) = mpsc::channel::<oneshot::Sender<Result<(), String>>>(1);
         let service = tokio::spawn(serve(
             input,
-            events,
             |_| unreachable!(),
             move || {
                 let pauses = pauses.clone();
@@ -555,28 +521,7 @@ mod tests {
             assert_eq!(call.await.unwrap().is_ok(), success);
         }
 
-        let playback = Proxy::new(&client, NAME, PATH, "io.github.bobozaur.YouTubeTV.Playback")
-            .await
-            .unwrap();
-        let mut started = playback.receive_signal("PlaybackStarted").await.unwrap();
-        let earlier = Instant::now() - Duration::from_secs(2);
-        starts
-            .send(PlaybackStart {
-                at: earlier,
-                intentional: true,
-            })
-            .await
-            .unwrap();
-        let message = next_message(&mut started).await;
-        let (intentional, timestamp) = message.body().deserialize::<(bool, u64)>().unwrap();
-        let age = gtk::glib::monotonic_time() as u64 - timestamp;
-        assert!(intentional);
-        assert!(
-            (1_990_000..3_000_000).contains(&age),
-            "unexpected event age {age}"
-        );
-
-        drop(starts);
+        drop(updates);
         service.await.unwrap().unwrap();
     }
 
